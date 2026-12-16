@@ -1384,6 +1384,10 @@ impl Context {
     /// hardware queues to avoid KFD queue create/destroy thrashing on transient streams.
     pub fn destroy_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
+        // Completion was confirmed before this queue can be recycled.
+        if let Some(ring) = self.kernarg_ring.lock().expect("kernarg ring lock").as_mut() {
+            ring.retire_queue(stream.queue_id);
+        }
         if stream.queue_id != self.default_queue {
             let mut fq = self.free_queues.lock().expect("free_queues lock");
             if fq.len() < MAX_POOLED_QUEUES {
@@ -1956,14 +1960,17 @@ impl Context {
             release_scope,
         );
 
-        self.backend
-            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes())?;
-        if !already_dirty {
-            self.dirty_queues
-                .lock()
-                .expect("dirty queues lock")
-                .insert(target_stream.queue_id);
-        }
+        let submitted = self
+            .backend
+            .submit_aql_packet(target_stream.queue_id, &pkt.to_bytes());
+        // An error can arrive after a packet is published. Keep the queue
+        // pending until synchronization confirms whether it ran. Inserting
+        // after the attempt also preserves submissions racing with a flush.
+        self.dirty_queues
+            .lock()
+            .expect("dirty queues lock")
+            .insert(target_stream.queue_id);
+        submitted?;
         drop(ring_guard);
 
         if let Some(start) = t0 {
@@ -2260,11 +2267,15 @@ impl Context {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let _ = self.flush_dirty_queues();
+        let queues_flushed = self.flush_dirty_queues().is_ok();
         if let Ok(mut ring) = self.kernarg_ring.lock() {
             if let Some(mut r) = ring.take() {
-                r.drain(&*self.backend, &self.signal_pool);
-                let _ = self.backend.free_vram(self.device_index, r.base());
+                let ring_drained = r.drain(&*self.backend, &self.signal_pool).is_ok();
+                // A failed fence does not prove that the GPU has stopped
+                // reading this allocation. Quarantine its VRAM in that case.
+                if queues_flushed && ring_drained {
+                    let _ = self.backend.free_vram(self.device_index, r.base());
+                }
             }
         }
         if let Ok(mut im) = self.internal_module.lock() {

@@ -186,7 +186,11 @@ pub(crate) fn compute_dtod_min_bytes() -> usize {
 
 /// Rounds `len` up to a whole number of kernarg blocks (minimum one block).
 pub(crate) const fn kernarg_block_len(len: usize) -> usize {
-    let blocks = if len == 0 { 1 } else { len.div_ceil(KERNARG_ALIGN) };
+    let blocks = if len == 0 {
+        1
+    } else {
+        len.div_ceil(KERNARG_ALIGN)
+    };
     blocks * KERNARG_ALIGN
 }
 
@@ -262,7 +266,7 @@ impl KernargRing {
         let mut wrapped = false;
         if self.seg_used + need > self.seg_size {
             let next = (self.cur_seg + 1) % KERNARG_RING_SEGMENTS;
-            self.fence_segment(backend, pool, self.cur_seg);
+            self.fence_segment(backend, pool, self.cur_seg)?;
             wrapped = !self.seg_fences[next].is_empty();
             self.reclaim_segment(backend, pool, next)?;
             self.cur_seg = next;
@@ -279,12 +283,17 @@ impl KernargRing {
     }
 
     /// Enqueues a signalled barrier on every queue that used segment `seg`.
-    fn fence_segment(&mut self, backend: &dyn DeviceBackend, pool: &Mutex<Vec<SignalId>>, seg: usize) {
-        let queues = std::mem::take(&mut self.seg_queues[seg]);
-        for queue in queues {
-            let Ok(sig) = acquire_pooled_signal(backend, Some(pool), None, 1) else {
-                continue;
-            };
+    fn fence_segment(
+        &mut self,
+        backend: &dyn DeviceBackend,
+        pool: &Mutex<Vec<SignalId>>,
+        seg: usize,
+    ) -> Result<(), RuntimeError> {
+        // Remove a queue only after its marker has been accepted. A full queue,
+        // failed allocation or transient submission error gives no proof that
+        // the kernels which read this segment have finished.
+        while let Some(&queue) = self.seg_queues[seg].last() {
+            let sig = acquire_pooled_signal(backend, Some(pool), None, 1)?;
             let pkt = BarrierAndPacket {
                 header: encode_aql_header(
                     AqlPacketType::BarrierAnd,
@@ -298,13 +307,23 @@ impl KernargRing {
                 reserved2: 0,
                 completion_signal: sig.0,
             };
-            if backend.submit_aql_packet(queue, &pkt.to_bytes()).is_ok() {
-                self.seg_fences[seg].push(sig);
-            } else {
-                // The queue was destroyed; `destroy_stream` synchronizes it first, so every
-                // dispatch that referenced this segment from that queue has already retired.
-                release_pooled_signal(backend, Some(pool), sig);
+            if let Err(e) = backend.submit_aql_packet(queue, &pkt.to_bytes()) {
+                // A backend may report failure after publishing the packet.
+                // This marker might still be written by the device, so leave
+                // it allocated and keep the queue for a later successful fence.
+                return Err(e.into());
             }
+            self.seg_fences[seg].push(sig);
+            self.seg_queues[seg].pop();
+        }
+        Ok(())
+    }
+
+    /// A successfully synchronized queue has consumed every kernarg it used.
+    /// Call before recycling or destroying that queue.
+    pub(crate) fn retire_queue(&mut self, queue: QueueId) {
+        for queues in &mut self.seg_queues {
+            queues.retain(|&id| id != queue);
         }
     }
 
@@ -315,22 +334,28 @@ impl KernargRing {
         pool: &Mutex<Vec<SignalId>>,
         seg: usize,
     ) -> Result<(), RuntimeError> {
-        while let Some(sig) = self.seg_fences[seg].pop() {
-            if let Err(e) = backend.signal_wait(sig, 0) {
-                // Quarantine `sig` (leak it) while the hung GPU may still write to it.
-                return Err(e.into());
-            }
+        while let Some(&sig) = self.seg_fences[seg].last() {
+            // Keep the signal attached to this segment when waiting fails. A
+            // later reservation must retry the same fence before reusing bytes.
+            backend.signal_wait(sig, 0)?;
+            self.seg_fences[seg].pop();
             release_pooled_signal(backend, Some(pool), sig);
         }
         Ok(())
     }
 
-    /// Waits for all outstanding fences and returns their signals to `pool`.
-    pub(crate) fn drain(&mut self, backend: &dyn DeviceBackend, pool: &Mutex<Vec<SignalId>>) {
+    /// Fences every queue still using the allocation, then waits for every
+    /// fence. An error leaves unresolved work tracked by this ring.
+    pub(crate) fn drain(
+        &mut self,
+        backend: &dyn DeviceBackend,
+        pool: &Mutex<Vec<SignalId>>,
+    ) -> Result<(), RuntimeError> {
         for seg in 0..KERNARG_RING_SEGMENTS {
-            self.seg_queues[seg].clear();
-            let _ = self.reclaim_segment(backend, pool, seg);
+            self.fence_segment(backend, pool, seg)?;
+            self.reclaim_segment(backend, pool, seg)?;
         }
+        Ok(())
     }
 }
 
@@ -382,8 +407,12 @@ mod tests {
         // fences is outstanding at any time.
         assert!(ring.outstanding_fences() <= KERNARG_RING_SEGMENTS);
         assert!(seen.contains(&base));
-        ring.drain(&backend, &pool);
+        ring.drain(&backend, &pool).unwrap();
         assert_eq!(ring.outstanding_fences(), 0);
         assert!(!pool.lock().expect("pool").is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "launch_ring_tests.rs"]
+mod ring_lifetime_tests;
