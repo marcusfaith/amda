@@ -632,6 +632,20 @@ impl VmmRegistry {
             }
         }
 
+        // Each reserved VA currently owns independent backend storage. Until
+        // DeviceBackend can map one physical allocation at multiple addresses,
+        // accepting overlapping physical ranges would return incoherent data.
+        // Adjacent, disjoint ranges of the same handle remain valid.
+        if st.mappings.values().any(|existing| {
+            existing.handle == handle
+                && existing.offset < phys_end
+                && offset < existing.offset.saturating_add(existing.size)
+        }) {
+            return Err(RuntimeError::InvalidArgument(
+                "overlapping VMM physical mappings are unsupported".to_owned(),
+            ));
+        }
+
         {
             let Some(phys) = st.physical_handles.get_mut(&handle) else {
                 return Err(RuntimeError::InvalidArgument(
