@@ -980,7 +980,12 @@ impl ExecutionGraph {
             target: isa,
             kernels: vec![cur_ir],
         };
-        let art = compiler.compile_ir_at_tier(&fused_mod, isa, CompileTier::Tier1Optimizing)?;
+        let art = compiler.compile_ir_at_tier_with_mode(
+            &fused_mod,
+            isa,
+            CompileTier::Tier1Optimizing,
+            crate::module::prefer_native_hsaco(backend, device),
+        )?;
         let code_obj = backend.load_code_object(device, &art.hsaco)?;
         let (fused_handle, fused_meta) = match backend.get_kernel(code_obj, &fused_mod.kernels[0].name)
         {
@@ -1624,7 +1629,11 @@ impl ExecutionGraph {
             let Some((ptx, kname)) = emit_portable_gemm_lt_ptx(op_ty) else {
                 return Ok(None);
             };
-            let art = compiler.compile_ptx(&ptx, isa)?;
+            let art = compiler.compile_module_artifact_with_mode(
+                ptx.as_bytes(),
+                isa,
+                crate::module::prefer_native_hsaco(backend, device),
+            )?;
             let code_obj = backend.load_code_object(device, &art.hsaco)?;
             let (kh, km) = match backend.get_kernel(code_obj, kname) {
                 Ok(v) => v,

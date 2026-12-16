@@ -240,6 +240,16 @@ impl Compiler {
         target: IsaTarget,
         policy: TierPolicy,
     ) -> Result<CompiledArtifact, CompileError> {
+        self.compile_ptx_for_mode(ptx_src, target, policy, true)
+    }
+
+    fn compile_ptx_for_mode(
+        &self,
+        ptx_src: &str,
+        target: IsaTarget,
+        policy: TierPolicy,
+        prefer_native_hsaco: bool,
+    ) -> Result<CompiledArtifact, CompileError> {
         let known_tier = match policy {
             TierPolicy::ForceTier0 => Some(CompileTier::Tier0Fast),
             TierPolicy::ForceTier1 => Some(CompileTier::Tier1Optimizing),
@@ -270,9 +280,7 @@ impl Compiler {
             }
             let ptx_mod = parse_ptx(ptx_src)?;
             let ir = lower_ptx_to_ir(&ptx_mod, target)?;
-            let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-            self.cache.put(key, &artifact.hsaco)?;
-            return Ok(artifact);
+            return self.emit_and_cache(ir, target, tier, key, prefer_native_hsaco);
         }
 
         let auto_key = compute_auto_key(target, ptx_src.as_bytes());
@@ -342,9 +350,7 @@ impl Compiler {
         }
         self.cache.record_miss();
 
-        let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-        self.cache.put(key, &artifact.hsaco)?;
-        Ok(artifact)
+        self.emit_and_cache(ir, target, tier, key, prefer_native_hsaco)
     }
 
     /// Compiles an already-lowered [`IrModule`] directly at `tier` (used for hot promotion).
@@ -353,6 +359,18 @@ impl Compiler {
         ir: &IrModule,
         target: IsaTarget,
         tier: CompileTier,
+    ) -> Result<CompiledArtifact, CompileError> {
+        self.compile_ir_at_tier_with_mode(ir, target, tier, true)
+    }
+
+    /// Like [`Self::compile_ir_at_tier`], allowing the virtual backend to run a fused
+    /// kernel from its IR if register pressure prevents native code generation.
+    pub fn compile_ir_at_tier_with_mode(
+        &self,
+        ir: &IrModule,
+        target: IsaTarget,
+        tier: CompileTier,
+        prefer_native_hsaco: bool,
     ) -> Result<CompiledArtifact, CompileError> {
         let ir_bytes = ir.to_bytes();
         let aot_key = ArtifactCache::compute_aot_key(target, tier, &ir_bytes);
@@ -371,9 +389,7 @@ impl Compiler {
             }
         }
 
-        let artifact = self.emit_ir_for_tier(ir.clone(), target, tier, false)?;
-        self.cache.put(key, &artifact.hsaco)?;
-        Ok(artifact)
+        self.emit_and_cache(ir.clone(), target, tier, key, prefer_native_hsaco)
     }
 
     /// Compiles and caches a single named `.entry` kernel from an already-parsed [`PtxModule`].
@@ -387,6 +403,18 @@ impl Compiler {
         kernel_name: &str,
         target: IsaTarget,
         policy: TierPolicy,
+    ) -> Result<CompiledArtifact, CompileError> {
+        self.compile_single_for_mode(ptx_mod, module_digest, kernel_name, target, policy, true)
+    }
+
+    fn compile_single_for_mode(
+        &self,
+        ptx_mod: &PtxModule,
+        module_digest: &[u8; 32],
+        kernel_name: &str,
+        target: IsaTarget,
+        policy: TierPolicy,
+        prefer_native_hsaco: bool,
     ) -> Result<CompiledArtifact, CompileError> {
         let ptx_kernel = ptx_mod
             .kernels
@@ -442,9 +470,7 @@ impl Compiler {
             }
         }
 
-        let artifact = self.emit_ir_for_tier(ir, target, tier, false)?;
-        self.cache.put(key, &artifact.hsaco)?;
-        Ok(artifact)
+        self.emit_and_cache(ir, target, tier, key, prefer_native_hsaco)
     }
 
     /// Compiles or loads from AOT/disk cache a single `.entry` kernel from raw `ptx_src` without
@@ -459,6 +485,25 @@ impl Compiler {
         kernel_name: &str,
         target: IsaTarget,
         policy: TierPolicy,
+    ) -> Result<CompiledArtifact, CompileError> {
+        self.compile_ptx_single_kernel_lazy_with_mode(
+            ptx_src, entries, fallback_mod, module_digest, kernel_name, target, policy, true,
+        )
+    }
+
+    /// Like [`Self::compile_ptx_single_kernel_lazy`], allowing uncached IR-only output
+    /// on register exhaustion for the virtual backend when `prefer_native_hsaco` is false.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_ptx_single_kernel_lazy_with_mode(
+        &self,
+        ptx_src: &str,
+        entries: &[(String, usize, usize)],
+        fallback_mod: &std::sync::OnceLock<PtxModule>,
+        module_digest: &[u8; 32],
+        kernel_name: &str,
+        target: IsaTarget,
+        policy: TierPolicy,
+        prefer_native_hsaco: bool,
     ) -> Result<CompiledArtifact, CompileError> {
         let mut key_payload = Vec::with_capacity(48 + kernel_name.len());
         key_payload.extend_from_slice(b"single-kernel\0");
@@ -497,12 +542,13 @@ impl Compiler {
         if let Some(sliced) = slice_ptx_for_single_entry(ptx_src, entries, kernel_name) {
             if let Ok(parsed_slice) = parse_ptx(&sliced) {
                 if parsed_slice.kernels.iter().any(|k| k.name == kernel_name) {
-                    return self.compile_ptx_single_kernel(
+                    return self.compile_single_for_mode(
                         &parsed_slice,
                         module_digest,
                         kernel_name,
                         target,
                         policy,
+                        prefer_native_hsaco,
                     );
                 }
             }
@@ -516,7 +562,9 @@ impl Compiler {
                 fallback_mod.get().expect("fallback PtxModule initialized")
             }
         };
-        self.compile_ptx_single_kernel(full_mod, module_digest, kernel_name, target, policy)
+        self.compile_single_for_mode(
+            full_mod, module_digest, kernel_name, target, policy, prefer_native_hsaco,
+        )
     }
 
     fn hydrate_cached_artifact(
@@ -535,6 +583,7 @@ impl Compiler {
                 parsed.isa
             )));
         }
+        validate_native_hsaco(&parsed)?;
         let ir = if let Some(payload) = &parsed.amda_ir_payload {
             IrModule::from_bytes(payload)?
         } else if let Some(ir) = fallback_ir {
@@ -560,13 +609,18 @@ impl Compiler {
         })
     }
 
-    fn emit_ir_for_tier(
+    fn emit_and_cache(
         &self,
         mut ir: IrModule,
         target: IsaTarget,
         tier: CompileTier,
-        cache_hit: bool,
+        key: [u8; 32],
+        prefer_native_hsaco: bool,
     ) -> Result<CompiledArtifact, CompileError> {
+        let cache_native = |artifact: CompiledArtifact| {
+            self.cache.put(key, &artifact.hsaco)?;
+            Ok(artifact)
+        };
         let mut metas: Vec<_> = ir.kernels.iter().map(|k| k.metadata.clone()).collect();
 
         if tier == CompileTier::Tier0Fast {
@@ -580,14 +634,14 @@ impl Compiler {
                 &native.combined_text,
                 Some(&ir_bytes),
             );
-            return Ok(CompiledArtifact {
+            return cache_native(CompiledArtifact {
                 tier,
                 hsaco,
                 llvm_ir: None,
                 native_asm: Some(native.full_disasm),
                 regalloc,
                 ir,
-                cache_hit,
+                cache_hit: false,
             });
         }
 
@@ -724,14 +778,14 @@ impl Compiler {
                                 &ir,
                                 None,
                             );
-                            return Ok(CompiledArtifact {
+                            return cache_native(CompiledArtifact {
                                 tier,
                                 hsaco,
                                 llvm_ir: Some(llvm),
                                 native_asm: None,
                                 regalloc,
                                 ir,
-                                cache_hit,
+                                cache_hit: false,
                             });
                         }
                     }
@@ -739,84 +793,41 @@ impl Compiler {
             }
         }
 
-        let ir_bytes = ir.to_bytes();
-        // External LLVM unavailable or disabled on Tier 1: try Tier 0 machine codegen as fallback,
-        // and gracefully emit placeholder descriptors + s_endpgm if Tier 0 register caps are exceeded.
-        // Drop any Tier-1-only `__amda_wp64` companion metadata since Tier 0 only emits base kernels.
-        let metas = base_metas;
-        match compile_tier0_native(&ir, target) {
-            Ok(native) => {
-                let regalloc = native.kernels.iter().map(|k| k.summary.clone()).collect();
-                let hsaco = build_hsaco_with_rodata(
-                    target,
-                    &metas,
-                    Some(&native.combined_rodata),
-                    &native.combined_text,
-                    Some(&ir_bytes),
-                );
-                Ok(CompiledArtifact {
-                    tier,
-                    hsaco,
-                    llvm_ir: Some(llvm),
-                    native_asm: Some(native.full_disasm),
-                    regalloc,
-                    ir,
-                    cache_hit,
-                })
-            }
-            Err(err) if crate::backend::regalloc::is_regalloc_exhausted(&err) => {
-                let endpgm = fallback_endpgm_bytes(target);
-                let mut placeholder_text = Vec::with_capacity(ir.kernels.len().max(1) * 64);
-                let mut placeholder_rodata = Vec::with_capacity(ir.kernels.len() * 64);
-                let mut descriptors = Vec::with_capacity(ir.kernels.len());
-
-                for kernel in &ir.kernels {
-                    while !placeholder_text.len().is_multiple_of(64) {
-                        placeholder_text.push(0);
-                    }
-                    let entry_off = placeholder_text.len() as i64;
-                    placeholder_text.extend_from_slice(&endpgm);
-                    let kd = AmdhsaKernelDescriptor::new(
-                        target,
-                        8,
-                        16,
-                        kernel.shared_bytes,
-                        kernel.metadata.kernarg_segment_size,
-                        entry_off,
-                    );
-                    placeholder_rodata.extend_from_slice(&kd.to_bytes());
-                    descriptors.push(kd);
-                }
-                if placeholder_text.is_empty() {
-                    placeholder_text.extend_from_slice(&endpgm);
-                }
-
-                let hsaco = build_hsaco_with_rodata(
-                    target,
-                    &metas,
-                    Some(&placeholder_rodata),
-                    &placeholder_text,
-                    Some(&ir_bytes),
-                );
-                let regalloc = synthesize_regalloc_from_descriptors(
-                    target,
-                    &descriptors,
-                    placeholder_text.len(),
-                    &ir,
-                    None,
-                );
-                Ok(CompiledArtifact {
+        // Only real code may enter the shared cache. On a virtual device the
+        // interpreter can still execute the IR if the fallback allocator runs out.
+        let native = match compile_tier0_native(&ir, target) {
+            Ok(native) => native,
+            Err(e) if !prefer_native_hsaco && backend::regalloc::is_regalloc_exhausted(&e) => {
+                let hsaco = amda_elf::elf64::build_virtual_hsaco(target, &base_metas, &ir.to_bytes());
+                return Ok(CompiledArtifact {
                     tier,
                     hsaco,
                     llvm_ir: Some(llvm),
                     native_asm: None,
-                    regalloc,
+                    regalloc: Vec::new(),
                     ir,
-                    cache_hit,
-                })
+                    cache_hit: false,
+                });
             }
-            Err(err) => Err(err),
-        }
+            Err(e) => return Err(e),
+        };
+        let regalloc = native.kernels.iter().map(|k| k.summary.clone()).collect();
+        let hsaco = build_hsaco_with_rodata(
+            target,
+            &base_metas,
+            Some(&native.combined_rodata),
+            &native.combined_text,
+            Some(&ir.to_bytes()),
+        );
+        cache_native(CompiledArtifact {
+            tier,
+            hsaco,
+            llvm_ir: Some(llvm),
+            native_asm: Some(native.full_disasm),
+            regalloc,
+            ir,
+            cache_hit: false,
+        })
     }
 
     /// Compiles arbitrary module bytes passed to `cuModuleLoadData` (PTX, fatbin, or native HSACO).
@@ -841,7 +852,8 @@ impl Compiler {
     ///
     /// When `prefer_native_hsaco` is `true` (hardware `KfdBackend`), matching `FATBIN_KIND_AMDGPU_ELF`
     /// entries inside hybrid fatbins are loaded directly with zero runtime PTX JIT. When `false`
-    /// (`MockBackend`), embedded PTX fallback entries are preferred so virtual execution succeeds.
+    /// (`MockBackend`), prefer embedded PTX and allow uncached IR-only images with empty
+    /// `.text` if Tier 1 cannot produce machine code because of register pressure.
     pub fn compile_module_artifact_with_mode(
         &self,
         data: &[u8],
@@ -872,6 +884,9 @@ impl Compiler {
                     parsed.isa
                 )));
             }
+            if prefer_native_hsaco {
+                validate_native_hsaco(&parsed)?;
+            }
             let ir = if let Some(payload) = &parsed.amda_ir_payload {
                 IrModule::from_bytes(payload)?
             } else {
@@ -891,11 +906,14 @@ impl Compiler {
                 cache_hit: false,
             })
         };
+        let compile = |ptx: &str| {
+            self.compile_ptx_for_mode(ptx, target, TierPolicy::from_env(), prefer_native_hsaco)
+        };
         match inspect_module_bytes_for_target(data, Some(target), prefer_native_hsaco)? {
             ExtractedInput::Hsaco(bytes) => wrap_hsaco(bytes.to_vec()),
             ExtractedInput::FatbinHsaco(bytes) => wrap_hsaco(bytes),
-            ExtractedInput::RawPtx(src) => self.compile_ptx(src, target),
-            ExtractedInput::FatbinPtx(src) => self.compile_ptx(&src, target),
+            ExtractedInput::RawPtx(src) => compile(src),
+            ExtractedInput::FatbinPtx(src) => compile(&src),
         }
     }
 
@@ -1498,6 +1516,59 @@ fn compute_auto_key(target: IsaTarget, source: &[u8]) -> [u8; 32] {
     sha256(&buf)
 }
 
+/// Reject interpreter-only images, including the padded end-program stubs
+/// emitted by older Tier 1 compilers when both native backends failed.
+pub fn validate_native_hsaco(image: &HsacoImage) -> Result<(), CompileError> {
+    let text = image
+        .sections
+        .iter()
+        .find(|s| s.name == ".text")
+        .map_or(&[][..], |s| s.data.as_slice());
+    if text.is_empty() {
+        return Err(CompileError::InvalidFatbin(
+            "HSACO lacks .text machine code section".to_owned(),
+        ));
+    }
+
+    // A real return-only kernel can have the same four bytes and descriptor.
+    // Check the complete legacy layout before decoding any embedded IR.
+    let n = image.kernels.len();
+    let Some(payload) = &image.amda_ir_payload else {
+        return Ok(());
+    };
+    if n == 0 || image.kernel_descriptors.len() != n || text.len() != (n - 1) * 64 + 4 {
+        return Ok(());
+    }
+    let endpgm = fallback_endpgm_bytes(image.isa);
+    for (i, chunk) in text.chunks(64).enumerate() {
+        let meta = &image.kernels[i];
+        let stub = AmdhsaKernelDescriptor::new(
+            image.isa,
+            8,
+            16,
+            meta.group_segment_fixed_size,
+            meta.kernarg_segment_size,
+            (i * 64) as i64,
+        );
+        if image.kernel_descriptors[i] != stub
+            || !chunk.starts_with(&endpgm)
+            || chunk[4..].iter().any(|&b| b != 0)
+        {
+            return Ok(());
+        }
+    }
+    if IrModule::from_bytes(payload)?.kernels.iter().any(|k| {
+        k.insts
+            .iter()
+            .any(|i| !matches!(i.op, IrOp::Return | IrOp::Label(_)))
+    }) {
+        return Err(CompileError::InvalidFatbin(
+            "HSACO contains legacy interpreter-only stubs, recompile from PTX".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 const fn fallback_endpgm_bytes(target: IsaTarget) -> [u8; 4] {
     if target.is_gfx11_family() || target.is_gfx12_family() {
         0xBFB0_0000u32.to_le_bytes()
@@ -1608,6 +1679,9 @@ fn synthesize_regalloc_from_hsaco(
         .iter()
         .find(|s| s.name == ".text")
         .map_or(0, |s| s.data.len());
+    if text_len == 0 {
+        return Vec::new();
+    }
     synthesize_regalloc_from_descriptors(
         target,
         &parsed.kernel_descriptors,
@@ -2017,11 +2091,11 @@ mod tests {
     }
 
     #[test]
-    fn tier1_and_warm_cache_bypass_tier0_regalloc_cap() {
+    fn tier1_and_warm_cache_require_native_code_under_register_pressure() {
         let high_sgpr_ptx = build_high_sgpr_pressure_ptx();
-        let compiler = Compiler::with_cache_dir(None);
 
         for target in [IsaTarget::Gfx1100, IsaTarget::Gfx942] {
+            let compiler = Compiler::with_cache_dir(None);
             // Tier 0 strictly errors when 51 live 64-bit uniform params (102 SGPRs) exceed Tier 0's cap.
             let err0 = compiler
                 .compile_ptx_with_policy(&high_sgpr_ptx, target, TierPolicy::ForceTier0)
@@ -2031,10 +2105,21 @@ mod tests {
                 "unexpected Tier 0 error: {err0}"
             );
 
-            // Auto policy escalates to Tier 1 and succeeds without running into Tier 0's cap.
-            let cold_t1 = compiler
-                .compile_ptx_with_policy(&high_sgpr_ptx, target, TierPolicy::Auto)
-                .expect("Auto should escalate high-SGPR kernel to Tier 1 and succeed");
+            // Finding llc does not guarantee it can generate code for this target.
+            let cold = compiler.compile_ptx_with_policy(&high_sgpr_ptx, target, TierPolicy::Auto);
+            let cold_t1 = match cold {
+                Ok(artifact) => artifact,
+                Err(err) => {
+                    assert_eq!(err, err0);
+                    assert!(!compiler.has_tier1_aot_or_cached(target, high_sgpr_ptx.as_bytes()));
+                    for policy in [TierPolicy::Auto, TierPolicy::ForceTier1] {
+                        let retry = compiler.compile_ptx_with_policy(&high_sgpr_ptx, target, policy);
+                        assert_eq!(retry.unwrap_err(), err0);
+                    }
+                    assert_eq!(compiler.cache_stats().hits, 0);
+                    continue;
+                }
+            };
             assert_eq!(cold_t1.tier, CompileTier::Tier1Optimizing);
             assert!(!cold_t1.cache_hit);
             let llvm = cold_t1.llvm_ir.as_deref().expect("cold Tier 1 emits LLVM IR");
@@ -2049,6 +2134,7 @@ mod tests {
                 parsed_elf.kernel_descriptors.len()
             );
             assert!(parsed_elf.kernels.iter().any(|k| k.name == "high_sgpr"));
+            assert!(parsed_elf.sections.iter().any(|s| s.name == ".text" && s.data.len() > 4));
             assert!(parsed_elf.amda_ir_payload.is_some());
 
             // Warm cache hit on both Auto and ForceTier1 skips parse/lower/Tier0/LLVM emission;

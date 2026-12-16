@@ -183,6 +183,10 @@ impl ArtifactCache {
         if let Some(dir) = &self.disk_dir {
             let path = dir.join(format!("{}.hsaco", to_hex(key)));
             if let Ok(bytes) = fs::read(&path) {
+                // Older compilers persisted interpreter stubs under executable keys.
+                // Do not promote those files to memory or count them as hits.
+                let image = amda_elf::parse_hsaco(&bytes).ok()?;
+                crate::validate_native_hsaco(&image).ok()?;
                 if let Ok(mut guard) = self.mem.write() {
                     guard.insert(*key, bytes.clone());
                 }
@@ -200,26 +204,11 @@ impl ArtifactCache {
 
     /// Looks up a cached HSACO artifact by key.
     pub fn get(&self, key: &[u8; 32]) -> Option<Vec<u8>> {
-        if let Ok(guard) = self.mem.read() {
-            if let Some(bytes) = guard.get(key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(bytes.clone());
-            }
+        let bytes = self.probe_cached(key);
+        if bytes.is_none() {
+            self.record_miss();
         }
-
-        if let Some(dir) = &self.disk_dir {
-            let path = dir.join(format!("{}.hsaco", to_hex(key)));
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(mut guard) = self.mem.write() {
-                    guard.insert(*key, bytes.clone());
-                }
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Some(bytes);
-            }
-        }
-
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        None
+        bytes
     }
 
     /// Stores a compiled HSACO artifact under `key` in memory and on disk (if configured).

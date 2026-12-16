@@ -410,19 +410,22 @@ fn discover_external_bundle_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// Checks whether `key` exists in any active external or embedded `.amda-aot` bundle.
+// A stale external entry must not mask another bundle's executable kernel.
+fn lookup_external_hsaco(key: &[u8; 32]) -> Option<Vec<u8>> {
+    discover_external_bundle_paths().into_iter().find_map(|path| {
+        let bytes = load_cached_external_bundle(&path)?.get(key)?;
+        let image = amda_elf::parse_hsaco(&bytes).ok()?;
+        crate::validate_native_hsaco(&image).ok()?;
+        Some(bytes)
+    })
+}
+
+/// Checks whether `key` has native code in any active bundle.
 pub fn probe_aot_exists(key: &[u8; 32]) -> bool {
-    if !aot_enabled() {
-        return false;
-    }
-    for path in discover_external_bundle_paths() {
-        if let Some(idx) = load_cached_external_bundle(&path) {
-            if idx.contains_key(key) {
-                return true;
-            }
-        }
-    }
-    embedded_aot().is_some_and(|idx| idx.contains_key(key))
+    // The built-in bundle is checked in tests, so keep its index-only fast path.
+    aot_enabled()
+        && (embedded_aot().is_some_and(|idx| idx.contains_key(key))
+            || lookup_external_hsaco(key).is_some())
 }
 
 /// Looks up and LZ4-decompresses `key` from external (`AMDA_AOT_BUNDLE` / `<prefix>/share/amda/aot`)
@@ -431,14 +434,7 @@ pub fn lookup_aot_hsaco(key: &[u8; 32]) -> Option<Vec<u8>> {
     if !aot_enabled() {
         return None;
     }
-    for path in discover_external_bundle_paths() {
-        if let Some(idx) = load_cached_external_bundle(&path) {
-            if let Some(hsaco) = idx.get(key) {
-                return Some(hsaco);
-            }
-        }
-    }
-    embedded_aot().and_then(|idx| idx.get(key))
+    lookup_external_hsaco(key).or_else(|| embedded_aot()?.get(key))
 }
 
 /// Summarizes embedded and external `.amda-aot` bundles for `amda info`.
@@ -558,6 +554,16 @@ mod tests {
         let scanned = scan_embedded_fatbin_ptx(&fake_elf).expect("scan fake ELF");
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0], sample_ptx);
+    }
+
+    #[test]
+    fn embedded_aot_entries_are_native() {
+        let idx = embedded_aot().unwrap();
+        for record in idx.records.iter() {
+            let bytes = idx.get(&record.key).unwrap();
+            let image = amda_elf::parse_hsaco(&bytes).unwrap();
+            crate::validate_native_hsaco(&image).unwrap();
+        }
     }
 
     #[test]

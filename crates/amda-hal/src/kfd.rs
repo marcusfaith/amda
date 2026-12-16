@@ -1137,11 +1137,8 @@ pub fn compute_hsaco_load_layout(image: &HsacoImage) -> Result<HsacoLoadLayout, 
 
     let rodata_bytes = rodata_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
     let text_bytes = text_sec.map(|s| s.data.as_slice()).unwrap_or(&[]);
-    if text_bytes.is_empty() {
-        return Err(HalError::InvalidCodeObject(
-            "HSACO lacks .text machine code section".to_owned(),
-        ));
-    }
+    amda_compiler::validate_native_hsaco(image)
+        .map_err(|e| HalError::InvalidCodeObject(e.to_string()))?;
 
     let text_sh_addr = text_sec.map_or(0, |s| s.addr);
     let rodata_sh_addr = rodata_sec.map_or(0, |s| s.addr);

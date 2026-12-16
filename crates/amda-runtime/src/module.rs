@@ -18,6 +18,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const LAZY_PTX_KERNEL_THRESHOLD: usize = 8;
 
+pub(crate) fn prefer_native_hsaco(backend: &dyn DeviceBackend, device: usize) -> bool {
+    backend
+        .devices()
+        .get(device)
+        .is_none_or(|d| d.backend_name != "mock-virtual-gpu")
+}
+
 /// Pre-loaded native Wave64/Wave32 `ggml` `mmvq` kernel handle & metadata entry.
 #[derive(Debug, Clone)]
 pub struct MmvqNativeEntry {
@@ -195,6 +202,7 @@ struct LazyPtxModule {
     device: usize,
     isa: IsaTarget,
     policy: TierPolicy,
+    prefer_native_hsaco: bool,
     compiled_kernels: Mutex<HashMap<String, KernelFunction>>,
     code_objects: Mutex<Vec<CodeObjectId>>,
 }
@@ -232,10 +240,7 @@ impl LoadedModule {
             || amda_compiler::is_tile_gemm_module_request(data)
             || amda_compiler::is_flash_attn_module_request(data)
             || amda_compiler::is_q4_gemv_module_request(data);
-        let prefer_native_hsaco = backend
-            .devices()
-            .get(device)
-            .is_none_or(|d| d.backend_name != "mock-virtual-gpu");
+        let prefer_native_hsaco = prefer_native_hsaco(&**backend, device);
         if !eager_forced {
             let extracted = inspect_module_bytes_for_target(data, Some(isa), prefer_native_hsaco)?;
             let maybe_ptx = match &extracted {
@@ -267,6 +272,7 @@ impl LoadedModule {
                                 device,
                                 isa,
                                 policy,
+                                prefer_native_hsaco,
                                 compiled_kernels: Mutex::new(HashMap::new()),
                                 code_objects: Mutex::new(Vec::new()),
                             }),
@@ -285,10 +291,7 @@ impl LoadedModule {
         isa: IsaTarget,
         data: &[u8],
     ) -> Result<Self, RuntimeError> {
-        let prefer_native_hsaco = backend
-            .devices()
-            .get(device)
-            .is_none_or(|d| d.backend_name != "mock-virtual-gpu");
+        let prefer_native_hsaco = prefer_native_hsaco(backend, device);
         let artifact =
             compiler.compile_module_artifact_with_mode(data, isa, prefer_native_hsaco)?;
         let image = parse_hsaco(&artifact.hsaco)?;
@@ -413,7 +416,7 @@ impl LoadedModule {
             return Err(RuntimeError::KernelNotFound(name.to_owned()));
         }
 
-        let artifact = lazy.compiler.compile_ptx_single_kernel_lazy(
+        let artifact = lazy.compiler.compile_ptx_single_kernel_lazy_with_mode(
             &lazy.ptx_src,
             &lazy.entries,
             &lazy.fallback_ptx_mod,
@@ -421,6 +424,7 @@ impl LoadedModule {
             name,
             lazy.isa,
             lazy.policy,
+            lazy.prefer_native_hsaco,
         )?;
         let code_object = lazy.backend.load_code_object(lazy.device, &artifact.hsaco)?;
         let (handle, resolved_meta) = match lazy.backend.get_kernel(code_object, name) {

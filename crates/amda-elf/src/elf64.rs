@@ -465,6 +465,39 @@ pub fn build_hsaco_with_rodata(
     code_bytes: &[u8],
     amda_ir_payload: Option<&[u8]>,
 ) -> Vec<u8> {
+    // Only RDNA3/RDNA3.5/RDNA4 (GFX11/GFX12) renumbered SOPP `s_endpgm` to `0xBFB0_0000`;
+    // CDNA (GFX9) and RDNA2 (`Gfx1030`) both encode `s_endpgm` as `0xBF81_0000`.
+    let fallback_endpgm: [u8; 4] = if isa.is_gfx11_family() || isa.is_gfx12_family() {
+        0xBFB0_0000u32.to_le_bytes()
+    } else {
+        0xBF81_0000u32.to_le_bytes()
+    };
+    let text_data = if code_bytes.is_empty() {
+        &fallback_endpgm[..]
+    } else {
+        code_bytes
+    };
+
+    build_image(isa, kernels, rodata_bytes, text_data, amda_ir_payload)
+}
+
+/// Packages interpreter input with no machine code or kernel descriptors.
+/// An empty `.text` makes this image ineligible for native loading.
+pub fn build_virtual_hsaco(
+    isa: IsaTarget,
+    kernels: &[KernelMetadata],
+    ir_payload: &[u8],
+) -> Vec<u8> {
+    build_image(isa, kernels, None, &[], Some(ir_payload))
+}
+
+fn build_image(
+    isa: IsaTarget,
+    kernels: &[KernelMetadata],
+    rodata_bytes: Option<&[u8]>,
+    text_data: &[u8],
+    amda_ir_payload: Option<&[u8]>,
+) -> Vec<u8> {
     let msgpack = encode_amdhsa_metadata(kernels);
     let note_bytes = build_amdgpu_note(&msgpack);
 
@@ -496,19 +529,6 @@ pub fn build_hsaco_with_rodata(
 
     let text_offset = align_up(headers_end, 16);
     let text_vaddr: u64 = 0x1000;
-    // Only RDNA3/RDNA3.5/RDNA4 (GFX11/GFX12) renumbered SOPP `s_endpgm` to `0xBFB0_0000`;
-    // CDNA (GFX9) and RDNA2 (`Gfx1030`) both encode `s_endpgm` as `0xBF81_0000`.
-    let fallback_endpgm: [u8; 4] = if isa.is_gfx11_family() || isa.is_gfx12_family() {
-        0xBFB0_0000u32.to_le_bytes()
-    } else {
-        0xBF81_0000u32.to_le_bytes()
-    };
-    let text_data = if code_bytes.is_empty() {
-        &fallback_endpgm[..]
-    } else {
-        code_bytes
-    };
-
     let mut cursor = text_offset + text_data.len();
 
     let rodata_layout = if let Some(rdata) = rodata_bytes.filter(|b| !b.is_empty()) {
