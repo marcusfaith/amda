@@ -13,6 +13,24 @@ use std::sync::RwLock;
 /// Cache namespace epoch bumped whenever HSACO ABI or IR serialization layout changes.
 pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.8.0-m8b";
 
+// A dynamic LDS symbol may be explicit (.extern) or declared with an
+// unsized array. Treat comments after '[' conservatively. Keep the epoch
+// of static-only PTX, including the embedded cuBLAS kernels. Per-kernel
+// keys contain a module digest rather than PTX, so invalidate all of them.
+fn source_epoch(source: &[u8]) -> std::borrow::Cow<'static, str> {
+    let dynamic = source.starts_with(b"single-kernel\0")
+        || std::str::from_utf8(source).is_ok_and(|ptx| {
+            ptx.contains(".shared")
+                && (ptx.contains(".extern")
+                    || ptx.split('[').skip(1).any(|tail| tail.trim_start().starts_with([']', '/'])))
+        });
+    if dynamic {
+        format!("{COMPILER_CACHE_EPOCH}-lds1").into()
+    } else {
+        COMPILER_CACHE_EPOCH.into()
+    }
+}
+
 pub(crate) fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
         && LlvmToolchain::discover().has_codegen_tools()
@@ -147,8 +165,9 @@ impl ArtifactCache {
 
     /// Computes the deterministic cache key for `(compiler_version, target_isa, tier, llvm_avail, source_bytes)`.
     pub fn compute_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(COMPILER_CACHE_EPOCH.len() + 26 + source.len());
-        buf.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
+        let epoch = source_epoch(source);
+        let mut buf = Vec::with_capacity(epoch.len() + 26 + source.len());
+        buf.extend_from_slice(epoch.as_bytes());
         buf.push(0);
         buf.extend_from_slice(target.as_str().as_bytes());
         buf.push(0);
@@ -164,7 +183,7 @@ impl ArtifactCache {
 
     /// Computes the LLVM-independent AOT bundle lookup key (`llvm = 1` for Tier 1).
     pub fn compute_aot_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        crate::aot::compute_aot_key(COMPILER_CACHE_EPOCH, target, tier, source)
+        crate::aot::compute_aot_key(&source_epoch(source), target, tier, source)
     }
 
     pub(crate) fn record_hit(&self) {
@@ -243,5 +262,26 @@ impl ArtifactCache {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[test]
+fn shared_layout_keys_skip_legacy_artifacts() {
+    let isa = IsaTarget::Gfx1151;
+    let tier = CompileTier::Tier0Fast;
+    for (source, changed) in [
+        (b".visible .entry test() { ret; }".as_slice(), false),
+        (b".shared .align 4 .b8 tile[4160];", false),
+        (b".extern .shared .align 64 .b8 dyn[];", true),
+        (b".extern .shared .b32 x;", true),
+        (b".shared .b8 dyn[ ];", true),
+        (b".shared .b8 dyn[ /* comment */ ];", true),
+        (b"single-kernel\0digest\0name", true),
+    ] {
+        // Tier 0 uses the same key for disk and AOT lookup.
+        let old = crate::aot::compute_aot_key(COMPILER_CACHE_EPOCH, isa, tier, source);
+        let key = ArtifactCache::compute_key(isa, tier, source);
+        assert_eq!(key, ArtifactCache::compute_aot_key(isa, tier, source));
+        assert_eq!(key != old, changed);
     }
 }

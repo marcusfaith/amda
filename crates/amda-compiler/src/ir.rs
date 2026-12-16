@@ -969,30 +969,40 @@ fn lower_kernel(
         }
     }
 
-    // 2. Shared memory symbol table (module-level + kernel-level, incl. `.extern .shared`)
-    let mut shared_offsets: HashMap<String, u32> = HashMap::new();
+    // 2. Static declarations precede a single dynamic region. All extern symbols
+    // alias its base, so the largest alignment also determines the fixed padding.
+    let shared = module.shared_decls.iter().chain(&ptx_k.shared_decls);
+    let overflow = || CompileError::LoweringError("shared memory size overflow".to_owned());
+    let mut shared_offsets = HashMap::new();
     let mut shared_bytes = 0u32;
-    for s in module
-        .shared_decls
-        .iter()
-        .chain(ptx_k.shared_decls.iter())
-        .filter(|s| !s.is_extern)
-    {
-        let align = s.align.max(s.ty.byte_size()).max(1);
-        shared_bytes = align_up_u32(shared_bytes, align);
-        shared_offsets.insert(s.name.clone(), shared_bytes);
-        shared_bytes += s.ty.byte_size() * s.count.max(1);
+    let mut dynamic_align = 16;
+    for s in shared.clone() {
+        if !s.align.is_power_of_two() {
+            return Err(CompileError::LoweringError(format!(
+                "invalid shared memory alignment {} for '{}'",
+                s.align, s.name
+            )));
+        }
+        let align = s.align.max(s.ty.byte_size());
+        if s.is_extern {
+            dynamic_align = dynamic_align.max(align);
+            continue;
+        }
+        let offset = shared_bytes
+            .checked_next_multiple_of(align)
+            .ok_or_else(overflow)?;
+        let size =
+            s.ty.byte_size()
+                .checked_mul(s.count.max(1))
+                .ok_or_else(overflow)?;
+        shared_bytes = offset.checked_add(size).ok_or_else(overflow)?;
+        shared_offsets.insert(s.name.clone(), offset);
     }
-    shared_bytes = align_up_u32(shared_bytes, 16);
-    for s in module
-        .shared_decls
-        .iter()
-        .chain(ptx_k.shared_decls.iter())
-        .filter(|s| s.is_extern)
-    {
-        let align = s.align.max(s.ty.byte_size()).max(1);
-        let ext_off = align_up_u32(shared_bytes, align);
-        shared_offsets.insert(s.name.clone(), ext_off);
+    shared_bytes = shared_bytes
+        .checked_next_multiple_of(dynamic_align)
+        .ok_or_else(overflow)?;
+    for s in shared.filter(|s| s.is_extern) {
+        shared_offsets.insert(s.name.clone(), shared_bytes);
     }
 
     // 2b. Module- and kernel-scope `.const` / initialized `.global` allocations (`addrspace(4)`)
@@ -6413,7 +6423,7 @@ const fn align_up_u32(val: u32, align: u32) -> u32 {
     if align <= 1 {
         val
     } else if align.is_power_of_two() {
-        (val + align - 1) & !(align - 1)
+        (val + (align - 1)) & !(align - 1)
     } else {
         let rem = val % align;
         if rem == 0 {
@@ -11078,5 +11088,67 @@ impl<'a> BinReader<'a> {
         std::str::from_utf8(bytes)
             .map(|s| s.to_owned())
             .map_err(|_| CompileError::InvalidIrPayload("invalid UTF-8 string in IR".to_owned()))
+    }
+}
+
+#[cfg(test)]
+mod shared_layout_tests {
+    use super::*;
+
+    fn lower(body: &str) -> Result<IrKernel, CompileError> {
+        let module = crate::ptx::parse_ptx(&format!(
+            ".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry test() {{\n{body}\nret;\n}}"
+        ))?;
+        lower_kernel(&module, &module.kernels[0], IsaTarget::Gfx1151)
+    }
+
+    #[test]
+    fn extern_aliases_share_the_aligned_end_of_static_storage() {
+        let kernel = lower(
+            ".shared .align 16 .b8 fixed[17];\n\
+             .extern .shared .align 4 .b32 first[];\n\
+             .extern .shared .align 64 .b8 second[];\n\
+             .reg .b32 %r<2>;\n\
+             mov.u32 %r0, first;\n\
+             mov.u32 %r1, second;",
+        )
+        .unwrap();
+        assert_eq!(kernel.shared_bytes, 64);
+        assert_eq!(kernel.metadata.group_segment_fixed_size, 64);
+        for inst in &kernel.insts[..2] {
+            assert!(matches!(
+                inst.op,
+                IrOp::Mov {
+                    src: IrOperand::SharedOffset(64),
+                    ..
+                }
+            ));
+        }
+        assert_eq!(lower(".shared .b8 buf[17];").unwrap().shared_bytes, 32);
+        assert_eq!(
+            lower(".extern .shared .align 64 .b8 buf[];")
+                .unwrap()
+                .shared_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn invalid_shared_layouts_fail_lowering() {
+        // Already-aligned values must not overflow at the last u32 boundary.
+        let large = lower(".shared .b8 a[4294967280];").unwrap();
+        assert_eq!(warp_pack64_subwarp_lds_stride(&large), u32::MAX - 15);
+        for decl in [
+            ".shared .align 0 .b8 a[1];",
+            ".extern .shared .align 3 .b32 a[];",
+            ".shared .b64 a[536870912];",
+            ".shared .b8 a[4294967292]; .shared .b32 b[1];",
+            ".shared .b8 a[4294967295];",
+        ] {
+            assert!(
+                matches!(lower(decl), Err(CompileError::LoweringError(_))),
+                "{decl}"
+            );
+        }
     }
 }

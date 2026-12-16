@@ -1,6 +1,7 @@
 //! Execution Graphs: pre-baked AQL packet replay and cross-kernel fusion hooks.
 
 use crate::error::RuntimeError;
+use crate::launch::checked_group_segment_size;
 use crate::memory::{
     align_up_alias, plan_activation_aliasing, ActivationAliasPlan, AliasStats, LivenessInterval,
     MemoryPool, TransientAlloc, ALIAS_ALIGNMENT,
@@ -389,6 +390,7 @@ impl ExecutionGraph {
     }
 
     /// Appends a kernel launch node and returns its node index.
+    /// `shared_mem` specifies additional dynamic bytes, excluding the kernel's fixed storage.
     pub fn add_kernel_node(
         &mut self,
         func: &KernelFunction,
@@ -3081,7 +3083,7 @@ impl ExecutionGraph {
             }
             active_ka[off..off + 8].copy_from_slice(&new_ptr.to_le_bytes());
         }
-        let (final_handle, final_grid, final_block, final_smem) = apply_graph_warp_pack(
+        let (final_handle, final_grid, final_block, packed_fixed) = apply_graph_warp_pack(
             warp_pack_allowed,
             base_handle,
             wp_cand,
@@ -3098,12 +3100,17 @@ impl ExecutionGraph {
             &active_ka,
             ro_cache,
         );
+        // Keep base metadata in the recipe. A later update may disable packing.
+        let mut packet_meta = active_meta.clone();
+        if let Some(fixed) = packed_fixed {
+            packet_meta.group_segment_fixed_size = fixed;
+        }
         Ok(StagedStep::Kernel {
             kernel_handle: final_handle,
-            metadata: active_meta.clone(),
+            metadata: packet_meta,
             grid_dim: final_grid,
             block_dim: final_block,
-            shared_mem: final_smem,
+            shared_mem: *shared_mem,
             kernarg_bytes: active_ka,
             access,
             recipe: Box::new(PacketRecipeKind::RegularKernel {
@@ -3707,6 +3714,16 @@ impl ExecutionGraph {
         true
     }
 
+    // Validate the source nodes before fusion can replace or elide their launches.
+    fn validate_group_segments(&self, limit: u32) -> Result<(), RuntimeError> {
+        for node in &self.nodes {
+            if let GraphNode::KernelLaunch { metadata, shared_mem, .. } = node {
+                checked_group_segment_size(metadata.group_segment_fixed_size, *shared_mem, limit)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn instantiate_internal(
         &self,
@@ -3725,10 +3742,12 @@ impl ExecutionGraph {
         signal_pool: Option<Arc<Mutex<Vec<SignalId>>>>,
     ) -> Result<ExecutableGraph, RuntimeError> {
         let topo = self.topological_order()?;
-        let is_mock_backend = backend
-            .devices()
-            .get(device)
-            .is_some_and(|d| d.backend_name == "mock-virtual-gpu");
+        let device_info = backend.devices().get(device).ok_or_else(|| {
+            RuntimeError::InvalidArgument("unknown graph device".to_owned())
+        })?;
+        let lds_limit = device_info.features.lds_bytes_per_cu;
+        self.validate_group_segments(lds_limit)?;
+        let is_mock_backend = device_info.backend_name == "mock-virtual-gpu";
         let warp_pack_allowed = isa.native_wave_size() == 64
             && !is_mock_backend
             && std::env::var("AMDA_DISABLE_WARP_PACK").as_deref() != Ok("1");
@@ -4419,6 +4438,7 @@ impl ExecutionGraph {
                             grid_dim,
                             block_dim,
                             shared_mem,
+                            lds_limit,
                         )?;
                         let (b_idx, p_idx) = push_baked_aql_packet_with_recipe(
                             &mut steps,
@@ -4483,6 +4503,7 @@ impl ExecutionGraph {
                                             [blocks, 1, 1],
                                             [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
                                             0,
+                                            lds_limit,
                                         )?;
                                         let acc = StepAccessProfile::exact(
                                             vec![ByteInterval::from_base_len(src, len as u64)],
@@ -4551,6 +4572,7 @@ impl ExecutionGraph {
                                         [blocks, 1, 1],
                                         [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
                                         0,
+                                        lds_limit,
                                     )?;
                                     let acc = StepAccessProfile::exact(
                                         Vec::new(),
@@ -4617,6 +4639,7 @@ impl ExecutionGraph {
                                         [blocks, 1, 1],
                                         [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
                                         0,
+                                        lds_limit,
                                     )?;
                                     let acc = StepAccessProfile::exact(
                                         Vec::new(),
@@ -4687,6 +4710,7 @@ impl ExecutionGraph {
                                         [blocks, 1, 1],
                                         [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
                                         0,
+                                        lds_limit,
                                     )?;
                                     let acc = StepAccessProfile::exact(
                                         Vec::new(),
@@ -4911,6 +4935,7 @@ impl ExecutionGraph {
             isa,
             compute_units,
             is_mock_backend,
+            lds_limit,
             warp_pack_allowed,
             force_system_fence,
             allow_concurrent,
@@ -5511,7 +5536,7 @@ fn apply_graph_warp_pack(
     grid_dim: [u32; 3],
     block_dim: [u32; 3],
     shared_mem: u32,
-) -> (KernelHandle, [u32; 3], [u32; 3], u32) {
+) -> (KernelHandle, [u32; 3], [u32; 3], Option<u32>) {
     if warp_pack_allowed
         && shared_mem == 0
         && block_dim == [32, 1, 1]
@@ -5523,11 +5548,11 @@ fn apply_graph_warp_pack(
                 wp_handle,
                 [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
                 [64, 1, 1],
-                wp_lds,
+                Some(wp_lds),
             );
         }
     }
-    (base_handle, grid_dim, block_dim, shared_mem)
+    (base_handle, grid_dim, block_dim, None)
 }
 
 fn repack_kernargs_if_needed(
@@ -5569,7 +5594,8 @@ const ALT_Q_SCRATCH_BYTES: usize = 32_768;
 
 const fn dyn_lds_vy_bytes(width: MmvqWaveWidth, ncols_x: u32) -> u32 {
     match width {
-        MmvqWaveWidth::W64 => 16 + ncols_x.div_ceil(32) * 36,
+        // The reduction scratch (16 bytes on Wave32) is already in kernel metadata.
+        MmvqWaveWidth::W64 => ncols_x.div_ceil(32) * 36,
         MmvqWaveWidth::W256 => 0,
     }
 }
@@ -8229,6 +8255,7 @@ fn encode_kernel_dispatch_packet_no_ka(
     grid_dim: [u32; 3],
     block_dim: [u32; 3],
     shared_mem: u32,
+    lds_limit: u32,
 ) -> Result<[u8; 64], RuntimeError> {
     let setup = if grid_dim[2] > 1 || block_dim[2] > 1 {
         3
@@ -8256,7 +8283,11 @@ fn encode_kernel_dispatch_packet_no_ka(
         grid_size_y: grid_dim[1].saturating_mul(block_dim[1]),
         grid_size_z: grid_dim[2].saturating_mul(block_dim[2]),
         private_segment_size: metadata.private_segment_fixed_size,
-        group_segment_size: shared_mem.max(metadata.group_segment_fixed_size),
+        group_segment_size: checked_group_segment_size(
+            metadata.group_segment_fixed_size,
+            shared_mem,
+            lds_limit,
+        )?,
         kernel_object: kernel_handle.0,
         kernarg_address: 0,
         reserved2: 0,
@@ -8271,7 +8302,7 @@ fn patch_packet_geometry_and_ka(
     metadata: &KernelMetadata,
     grid_dim: [u32; 3],
     block_dim: [u32; 3],
-    shared_mem: u32,
+    group_bytes: u32,
     kernarg_va: u64,
 ) -> Result<(), RuntimeError> {
     let setup: u16 = if grid_dim[2] > 1 || block_dim[2] > 1 {
@@ -8290,7 +8321,6 @@ fn patch_packet_geometry_and_ka(
     let gx = grid_dim[0].saturating_mul(block_dim[0]);
     let gy = grid_dim[1].saturating_mul(block_dim[1]);
     let gz = grid_dim[2].saturating_mul(block_dim[2]);
-    let group_bytes = shared_mem.max(metadata.group_segment_fixed_size);
 
     pkt[2..4].copy_from_slice(&setup.to_le_bytes());
     pkt[4..6].copy_from_slice(&wx.to_le_bytes());
@@ -8711,6 +8741,7 @@ pub struct ExecutableGraph {
     isa: IsaTarget,
     compute_units: u32,
     is_mock_backend: bool,
+    lds_limit: u32,
     warp_pack_allowed: bool,
     force_system_fence: bool,
     allow_concurrent: bool,
@@ -8905,6 +8936,7 @@ impl ExecutableGraph {
             }
         }
 
+        new_graph.validate_group_segments(self.lds_limit)?;
         if self
             .dirty_queues
             .lock()
@@ -9207,7 +9239,7 @@ impl ExecutableGraph {
                                 if !write_ka(&new_ka) {
                                     return Ok(Some(false));
                                 }
-                                let (final_h, final_grid, final_block, final_smem) =
+                                let (final_h, final_grid, final_block, packed_fixed) =
                                     apply_graph_warp_pack(
                                         self.warp_pack_allowed,
                                         *dispatched_base_handle,
@@ -9222,7 +9254,11 @@ impl ExecutableGraph {
                                     active_meta,
                                     final_grid,
                                     final_block,
-                                    final_smem,
+                                    checked_group_segment_size(
+                                        packed_fixed.unwrap_or(active_meta.group_segment_fixed_size),
+                                        *shared_mem,
+                                        self.lds_limit,
+                                    )?,
                                     ka_va,
                                 )?;
                                 set_access(compute_node_kernel_access(
@@ -9283,7 +9319,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     [1, 1, 1],
                                     [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(rms_norm_q8_1_access_profile(&rms, &q0));
@@ -9328,7 +9364,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     [1, 1, 1],
                                     [amda_compiler::q4_gemv::GGML_RMS_NORM_Q8_1_THREADS, 1, 1],
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(rms_norm_q8_1_direct_access_profile(&rms));
@@ -9390,7 +9426,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     [fc.n_heads, 1, 1],
                                     [amda_compiler::q4_gemv::GGML_FATTN_COMBINE_Q8_1_THREADS, 1, 1],
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(fattn_combine_q8_1_access_profile(
@@ -9471,7 +9507,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     [dec.nrows_dst / 32, 1, 1],
                                     [amda_compiler::GGML_MMVQ_GLU_Q8_1_THREADS, 1, 1],
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(mmvq_glu_q8_1_access_profile(
@@ -9539,7 +9575,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     grid,
                                     block,
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(access);
@@ -9596,7 +9632,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     dec.grid_dim,
                                     dec.block_dim,
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(mmq_access_profile(&dec));
@@ -9661,7 +9697,7 @@ impl ExecutableGraph {
                                     memop_meta,
                                     [blocks, 1, 1],
                                     [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
-                                    0,
+                                    memop_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(StepAccessProfile::exact(
@@ -9841,7 +9877,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     grid_dim,
                                     [amda_compiler::GGML_MMQ_THREADS, 1, 1],
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(mmq_access_profile(&glu_dec));
@@ -9914,7 +9950,7 @@ impl ExecutableGraph {
                                     native_meta,
                                     dec.grid_dim,
                                     dec.block_dim,
-                                    0,
+                                    native_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(StepAccessProfile::unknown());
@@ -10002,7 +10038,11 @@ impl ExecutableGraph {
                                     native_meta,
                                     dec.grid_dim,
                                     dec.block_dim,
-                                    single_smem,
+                                    checked_group_segment_size(
+                                        native_meta.group_segment_fixed_size,
+                                        single_smem,
+                                        self.lds_limit,
+                                    )?,
                                     ka_va,
                                 )?;
                                 set_access(mmvq_1d_access_profile_with_src(&dec, fused_x_src));
@@ -10202,7 +10242,11 @@ impl ExecutableGraph {
                                     native_meta,
                                     [width.grid_x_for_rows(total_rows), 1, 1],
                                     [width.threads(), 1, 1],
-                                    qkv_smem,
+                                    checked_group_segment_size(
+                                        native_meta.group_segment_fixed_size,
+                                        qkv_smem,
+                                        self.lds_limit,
+                                    )?,
                                     ka_va,
                                 )?;
                                 set_access(mmvq_qkv_access_profile_with_src(
@@ -10253,7 +10297,7 @@ impl ExecutableGraph {
                                     memop_meta,
                                     [blocks, 1, 1],
                                     [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
-                                    0,
+                                    memop_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(StepAccessProfile::exact(
@@ -10311,7 +10355,7 @@ impl ExecutableGraph {
                                     memop_meta,
                                     [blocks, 1, 1],
                                     [crate::launch::DTOD_BLOCK_THREADS, 1, 1],
-                                    0,
+                                    memop_meta.group_segment_fixed_size,
                                     ka_va,
                                 )?;
                                 set_access(StepAccessProfile::exact(
@@ -10923,5 +10967,29 @@ impl Drop for ExecutableGraph {
             let _ = self.backend.unload_code_object(obj);
         }
         let _ = self.captured_allocs.take();
+    }
+}
+
+#[cfg(test)]
+mod group_segment_tests {
+    use super::*;
+
+    #[test]
+    fn specialized_kernels_use_their_own_fixed_layout() {
+        let packed = Some((KernelHandle(2), 2048));
+        let select = |dynamic| {
+            apply_graph_warp_pack(true, KernelHandle(1), packed, [2, 1, 1], [32, 1, 1], dynamic)
+        };
+        assert_eq!(select(0), (KernelHandle(2), [1; 3], [64, 1, 1], Some(2048)));
+        assert_eq!(select(4), (KernelHandle(1), [2, 1, 1], [32, 1, 1], None));
+
+        // One block of quantized values uses 36 bytes in addition to any reduction scratch.
+        let width = MmvqWaveWidth::W64;
+        let dynamic = dyn_lds_vy_bytes(width, 32);
+        for (isa, total) in [(IsaTarget::Gfx1151, 52), (IsaTarget::Gfx942, 36)] {
+            for fixed in [width.lds_bytes(isa), width.qkv3_lds_bytes(isa)] {
+                assert_eq!(checked_group_segment_size(fixed, dynamic, 65536).unwrap(), total);
+            }
+        }
     }
 }

@@ -22,7 +22,7 @@ use crate::driver::{
     reset_device_contexts, set_device_cache_config_for, set_device_limit_for, validate_stream,
 };
 use crate::types::{
-    cudaOccupancyDisableCachingOverride, CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
+    CUdeviceptr, CUevent, CUfunction, CUgraph, CUgraphExec,
     CUgraphExecUpdateResult, CUgraphExecUpdateResultInfo, CUgraphNode, CUmodule, CUresult,
     CUstream, CUstreamCaptureMode, CUstreamCaptureStatus, CudaDeviceProp, CudaErrorT, CudaEventT,
     CudaFuncAttribute, CudaFuncAttributes, CudaFuncCache, CudaGraphExecT,
@@ -2049,46 +2049,33 @@ pub extern "C" fn cudaEventElapsedTime(
     })
 }
 
+// Keep the null-function device estimate, and use the same static allocation
+// as the driver when a registered kernel is supplied.
+fn occupancy_function(func: *const c_void) -> Result<CUfunction, CudaErrorT> {
+    let ctx = ensure_runtime_ctx_arc()?;
+    if func.is_null() {
+        Ok(core::ptr::null_mut())
+    } else {
+        resolve_runtime_function(func, ctx.device_index())
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
     numBlocks: *mut c_int,
-    _func: *const c_void,
+    func: *const c_void,
     blockSize: c_int,
     dynamicSMemSize: usize,
     flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
-        if numBlocks.is_null()
-            || blockSize <= 0
-            || blockSize > 1024
-            || (flags & !cudaOccupancyDisableCachingOverride) != 0
-        {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        let ctx = match ensure_runtime_ctx_arc() {
-            Ok(c) => c,
+        let hfunc = match occupancy_function(func) {
+            Ok(f) => f,
             Err(e) => return e,
         };
-        let info = ctx.device_info();
-        let lds_per_cu = info.features.lds_bytes_per_cu as usize;
-        if dynamicSMemSize > lds_per_cu {
-            unsafe {
-                *numBlocks = 0;
-            }
-            return CudaErrorT::CudaSuccess;
-        }
-        let max_threads_per_cu = 2048usize;
-        let by_threads = (max_threads_per_cu / (blockSize as usize)).max(1);
-        let by_lds = if dynamicSMemSize > 0 {
-            lds_per_cu / dynamicSMemSize
-        } else {
-            32
-        };
-        let active = by_threads.min(by_lds).min(32) as c_int;
-        unsafe {
-            *numBlocks = active;
-        }
-        CudaErrorT::CudaSuccess
+        map_cu_result(crate::driver::cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+            numBlocks, hfunc, blockSize, dynamicSMemSize, flags,
+        ))
     })
 }
 
@@ -2112,48 +2099,19 @@ pub extern "C" fn cudaOccupancyMaxActiveBlocksPerMultiprocessor(
 pub extern "C" fn cudaOccupancyMaxPotentialBlockSizeWithFlags(
     minGridSize: *mut c_int,
     blockSize: *mut c_int,
-    _func: *const c_void,
+    func: *const c_void,
     dynamicSMemSize: usize,
     blockSizeLimit: c_int,
     flags: c_uint,
 ) -> CudaErrorT {
     rt_try(|| {
-        if minGridSize.is_null()
-            || blockSize.is_null()
-            || (flags & !cudaOccupancyDisableCachingOverride) != 0
-        {
-            return CudaErrorT::CudaErrorInvalidValue;
-        }
-        let ctx = match ensure_runtime_ctx_arc() {
-            Ok(c) => c,
+        let hfunc = match occupancy_function(func) {
+            Ok(f) => f,
             Err(e) => return e,
         };
-        let info = ctx.device_info();
-        let wave = info.isa.native_wave_size() as c_int;
-        let cap = if blockSizeLimit > 0 {
-            blockSizeLimit.min(1024)
-        } else {
-            1024
-        };
-        let chosen_block = if cap >= 256 {
-            256
-        } else {
-            (cap / wave).max(1) * wave
-        };
-        let lds_per_cu = info.features.lds_bytes_per_cu as usize;
-        let by_threads = (2048usize / (chosen_block as usize)).max(1);
-        let by_lds = if dynamicSMemSize > 0 {
-            lds_per_cu / dynamicSMemSize
-        } else {
-            32
-        };
-        let blocks_per_cu = by_threads.min(by_lds).clamp(1, 32);
-        let grid = (info.features.compute_units as usize).saturating_mul(blocks_per_cu) as c_int;
-        unsafe {
-            *blockSize = chosen_block;
-            *minGridSize = grid;
-        }
-        CudaErrorT::CudaSuccess
+        map_cu_result(crate::driver::cuOccupancyMaxPotentialBlockSizeWithFlags(
+            minGridSize, blockSize, hfunc, None, dynamicSMemSize, blockSizeLimit, flags,
+        ))
     })
 }
 
@@ -2583,7 +2541,9 @@ pub extern "C" fn cudaLaunchKernel(
                 func, gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z
             ),
         );
-        let shared_bytes = u32::try_from(sharedMem).unwrap_or(u32::MAX);
+        let Ok(shared_bytes) = u32::try_from(sharedMem) else {
+            return CudaErrorT::CudaErrorInvalidValue;
+        };
         let rc = cuLaunchKernel(
             hfunc,
             gridDim.x,
@@ -2646,15 +2606,17 @@ pub extern "C" fn cudaFuncSetAttribute(
             Ok(c) => c,
             Err(e) => return e,
         };
-        if let Err(e) = resolve_runtime_function(func, ctx.device_index()) {
-            return e;
-        }
-        let lds_limit = ctx.device_info().features.lds_bytes_per_cu as usize;
+        let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
         match attr {
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize => {
-                if value < 0 || (value as usize) > lds_limit {
-                    return CudaErrorT::CudaErrorInvalidValue;
-                }
+                return map_cu_result(crate::driver::cuFuncSetAttribute(
+                    hfunc,
+                    crate::types::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    value,
+                ));
             }
             CudaFuncAttribute::cudaFuncAttributePreferredSharedMemoryCarveout => {
                 if !(-1..=100).contains(&value) {
@@ -2692,16 +2654,22 @@ pub extern "C" fn cudaFuncGetAttributes(
             Ok(c) => c,
             Err(e) => return e,
         };
-        if let Err(e) = resolve_runtime_function(func, ctx.device_index()) {
-            return e;
-        }
-        let info = ctx.device_info();
+        let hfunc = match resolve_runtime_function(func, ctx.device_index()) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
+        let (ctx, fixed) = match crate::driver::function_context_and_static_smem(hfunc) {
+            Ok(pair) => pair,
+            Err(e) => return map_cu_result(e),
+        };
+        let limit = ctx.device_info().features.lds_bytes_per_cu as usize;
         let out = CudaFuncAttributes {
+            sharedSizeBytes: fixed,
             maxThreadsPerBlock: 1024,
             numRegs: 32,
             ptxVersion: 80,
             binaryVersion: 80,
-            maxDynamicSharedSizeBytes: info.features.lds_bytes_per_cu as c_int,
+            maxDynamicSharedSizeBytes: limit.saturating_sub(fixed) as c_int,
             ..Default::default()
         };
         unsafe {

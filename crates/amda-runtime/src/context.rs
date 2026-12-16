@@ -3,7 +3,8 @@
 use crate::error::RuntimeError;
 use crate::graph::{CapturedAllocsGuard, ExecutableGraph, ExecutionGraph, PromotedKernelMap};
 use crate::launch::{
-    async_launch_enabled, compute_dtod_min_bytes, KernargRing, DTOD_BLOCK_THREADS,
+    async_launch_enabled, checked_group_segment_size, compute_dtod_min_bytes, KernargRing,
+    DTOD_BLOCK_THREADS,
     DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
     MEMSET_D32_KERNEL_NAME,
 };
@@ -1465,8 +1466,23 @@ impl Context {
         target.wait_event(&*self.backend, event)
     }
 
+    /// Check the original request before a launch can be deferred, captured or rewritten.
+    pub fn validate_shared_memory(
+        &self,
+        func: &KernelFunction,
+        dynamic_bytes: u32,
+    ) -> Result<(), RuntimeError> {
+        checked_group_segment_size(
+            func.metadata.group_segment_fixed_size,
+            dynamic_bytes,
+            self.device_info.features.lds_bytes_per_cu,
+        )?;
+        Ok(())
+    }
+
     /// Launches a kernel onto `stream` (or the default stream), converting CUDA `grid_dim`
     /// (in blocks) to HSA `grid_size` (total work-items = `grid_dim * block_dim`).
+    /// `shared_mem` is the dynamic request in bytes, excluding static kernel storage.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_kernel(
         &self,
@@ -1483,6 +1499,7 @@ impl Context {
             ));
         }
 
+        self.validate_shared_memory(func, shared_mem)?;
         let target_stream = stream.unwrap_or_else(|| self.default_stream());
         let promoted = self
             .promoted_kernels
@@ -1599,7 +1616,7 @@ impl Context {
             }
         }
 
-        let (active_handle, active_meta, grid_dim, block_dim, shared_mem, was_warp_packed, kernarg_bytes) =
+        let (active_handle, active_meta, grid_dim, block_dim, dynamic_bytes, was_warp_packed, kernarg_bytes) =
             if let Some((ref entry, ref dec)) = mmq_override {
                 (
                     entry.handle,
@@ -1644,7 +1661,7 @@ impl Context {
                     active_meta,
                     [grid_dim[0] / 2, grid_dim[1], grid_dim[2]],
                     [64, 1, 1],
-                    wp_lds,
+                    0,
                     true,
                     raw_kernarg_bytes,
                 )
@@ -1659,6 +1676,17 @@ impl Context {
                     raw_kernarg_bytes,
                 )
             };
+        // Packed kernels have their own fixed layout and require zero dynamic bytes.
+        let fixed_bytes = if was_warp_packed {
+            wp_lds
+        } else {
+            active_meta.group_segment_fixed_size
+        };
+        let group_segment_size = checked_group_segment_size(
+            fixed_bytes,
+            dynamic_bytes,
+            self.device_info.features.lds_bytes_per_cu,
+        )?;
         if was_warp_packed {
             if let Ok(mut st) = self.tier_stats.lock() {
                 st.warp_packed_launches += 1;
@@ -1680,7 +1708,7 @@ impl Context {
                 grid_dim,
                 block_dim,
                 setup_dims,
-                shared_mem,
+                group_segment_size,
                 target_stream,
                 &kernarg_bytes,
             )?
@@ -1740,7 +1768,7 @@ impl Context {
                 .checked_mul(block_dim[2])
                 .ok_or_else(|| RuntimeError::InvalidArgument("grid_size_z overflow".to_owned()))?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            group_segment_size,
             kernel_object: active_handle.0,
             kernarg_address: kernarg_ptr,
             reserved2: 0,
@@ -1822,7 +1850,7 @@ impl Context {
         grid_dim: [u32; 3],
         block_dim: [u32; 3],
         setup_dims: u16,
-        shared_mem: u32,
+        group_segment_size: u32,
         target_stream: Stream,
         kernarg_bytes: &[u8],
     ) -> Result<bool, RuntimeError> {
@@ -1852,7 +1880,7 @@ impl Context {
             grid_size_y: grid_size(grid_dim[1], block_dim[1], "y")?,
             grid_size_z: grid_size(grid_dim[2], block_dim[2], "z")?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            group_segment_size,
             kernel_object: active_handle.0,
             kernarg_address: 0,
             reserved2: 0,

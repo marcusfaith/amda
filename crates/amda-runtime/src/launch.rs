@@ -23,6 +23,23 @@ use amda_hal::{
 };
 use std::sync::Mutex;
 
+/// AQL carries the entire group segment. CUDA supplies only the additional
+/// dynamic bytes. The compiler accounts for alignment in the fixed prefix.
+pub(crate) fn checked_group_segment_size(
+    fixed: u32,
+    dynamic: u32,
+    limit: u32,
+) -> Result<u32, RuntimeError> {
+    fixed
+        .checked_add(dynamic)
+        .filter(|&total| total <= limit)
+        .ok_or_else(|| {
+            RuntimeError::InvalidArgument(format!(
+                "shared memory request ({fixed} fixed + {dynamic} dynamic bytes) exceeds {limit} bytes"
+            ))
+        })
+}
+
 /// Total bytes of VRAM reserved per context for asynchronous kernarg blocks.
 pub(crate) const KERNARG_RING_BYTES: usize = 4 << 20;
 /// Number of independently fenced segments in the kernarg ring.
