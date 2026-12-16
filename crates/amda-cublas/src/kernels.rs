@@ -81,6 +81,8 @@ pub const GEMM_KERNELS_PTX: &str = concat!(
         setp.ne.u32 %p3, %r11, 0;
 
         mov.f32 %f3, 0f00000000;
+        setp.eq.f32 %p4, %f1, 0f00000000;
+        @%p4 bra $L_AFTER_LOOP;
         mov.u32 %r20, 0;
 
     $L_LOOP:
@@ -473,6 +475,8 @@ pub const GEMM_KERNELS_PTX: &str = concat!(
 
         mov.f32 %f3, 0f00000000;
         setp.eq.u32 %p4, %r3, 0;
+        @%p4 bra $L_AFTER_LOOP;
+        setp.eq.f32 %p4, %f1, 0f00000000;
         @%p4 bra $L_AFTER_LOOP;
 
         cvta.to.global.u64 %rd15, %rd1;

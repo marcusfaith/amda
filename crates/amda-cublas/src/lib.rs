@@ -3036,7 +3036,9 @@ fn dispatch_gemm(
         Ok(())
     };
 
-    if fast.module == 0 {
+    // The generic F32 kernel skips A/B entirely when alpha is zero. Fast GEMM and GEMV
+    // kernels may accumulate a nonfinite product before scaling it by zero.
+    if fast.module == 0 || (matches!(prec, GemmPrecision::F32) && alpha == 0.0) {
         let rc = (api.cu_launch_kernel)(
             func,
             (m as u32).div_ceil(16),
@@ -7235,6 +7237,113 @@ mod tests {
             .is_some_and(|k| k.fast.module != 0);
         if std::env::var("AMDA_CUBLAS_NAIVE").as_deref() != Ok("1") {
             assert!(fast_loaded, "fast GEMM module must load on the virtual GPU");
+        }
+        assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn cublas_sgemm_zero_alpha_skips_ab_and_scales_c() {
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut handle: CublasHandleT = core::ptr::null_mut();
+        assert_eq!(cublasCreate_v2(&mut handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+
+        let mut d_a = core::ptr::null_mut();
+        let mut d_b = core::ptr::null_mut();
+        let mut d_c = core::ptr::null_mut();
+        assert_eq!(cudaMalloc(&mut d_a, 4), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaMalloc(&mut d_b, 4), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaMalloc(&mut d_c, 4), CudaErrorT::CudaSuccess);
+        let a = 2.0e38f32;
+        let b = 3.0f32;
+        assert_eq!(cudaMemcpy(d_a, (&a as *const f32).cast(), 4, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaMemcpy(d_b, (&b as *const f32).cast(), 4, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+
+        let run = |a_ptr: *const f32, b_ptr: *const f32, alpha: f32, beta: f32, initial: f32| -> f32 {
+            assert_eq!(cudaMemcpy(d_c, (&initial as *const f32).cast(), 4, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+            assert_eq!(
+                cublasSgemm_v2(handle, CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_N,
+                    1, 1, 1, &alpha, a_ptr, 1, b_ptr, 1, &beta, d_c as *mut f32, 1),
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            );
+            let mut result = f32::NAN;
+            assert_eq!(cudaMemcpy((&mut result as *mut f32).cast(), d_c, 4, CudaMemcpyKind::DeviceToHost), CudaErrorT::CudaSuccess);
+            result
+        };
+
+        assert_eq!(run(d_a as *const f32, d_b as *const f32, 0.0, 2.0, 5.0), 10.0);
+        if std::env::var("AMDA_CUBLAS_NAIVE").as_deref() != Ok("1") {
+            let fast_loaded = state()
+                .lock()
+                .expect("cublas state lock")
+                .handles
+                .get(&(handle as usize))
+                .and_then(|entry| entry.kernels)
+                .is_some_and(|kernels| kernels.fast.module != 0);
+            assert!(fast_loaded, "test must exercise zero-alpha dispatch with fast GEMM available");
+        }
+        assert_eq!(run(d_a as *const f32, d_b as *const f32, 0.0, 0.0, f32::NAN), 0.0);
+        assert_eq!(run(d_a as *const f32, d_b as *const f32, -0.0, 1.0, 5.0), 5.0);
+        let nan = f32::NAN;
+        assert_eq!(cudaMemcpy(d_a, (&nan as *const f32).cast(), 4, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        assert_eq!(run(d_a as *const f32, d_b as *const f32, 0.0, 1.0, 5.0), 5.0);
+        assert_eq!(cudaMemcpy(d_a, (&a as *const f32).cast(), 4, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        assert_eq!(run(d_a as *const f32, d_b as *const f32, 1.0, 0.0, 0.0), f32::INFINITY);
+
+        assert_eq!(cudaFree(d_a), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaFree(d_b), CudaErrorT::CudaSuccess);
+        assert_eq!(cudaFree(d_c), CudaErrorT::CudaSuccess);
+        assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn cublas_sgemm_zero_alpha_strided_and_indirect_batches() {
+        let _guard = BLAS_TEST_LOCK.lock().expect("blas lock");
+        assert_eq!(cudaSetDevice(0), CudaErrorT::CudaSuccess);
+        let mut handle: CublasHandleT = core::ptr::null_mut();
+        assert_eq!(cublasCreate_v2(&mut handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        let (mut d_a, mut d_b, mut d_c) = (core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+        let (mut aa, mut bb, mut cc) = (core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+        for p in [&mut d_a, &mut d_b, &mut d_c] {
+            assert_eq!(cudaMalloc(p, 8), CudaErrorT::CudaSuccess);
+        }
+        for p in [&mut aa, &mut bb, &mut cc] {
+            assert_eq!(cudaMalloc(p, 16), CudaErrorT::CudaSuccess);
+        }
+        let a = [2.0e38f32, f32::NAN];
+        let b = [3.0f32, 3.0];
+        let c = [5.0f32, 7.0];
+        for (dst, src) in [(d_a, a.as_ptr()), (d_b, b.as_ptr()), (d_c, c.as_ptr())] {
+            assert_eq!(cudaMemcpy(dst, src.cast(), 8, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        }
+        let alpha = 0.0f32;
+        let beta = 2.0f32;
+        assert_eq!(
+            cublasSgemmStridedBatched(handle, CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_N,
+                1, 1, 1, &alpha, d_a as *const f32, 1, 1, d_b as *const f32, 1, 1,
+                &beta, d_c as *mut f32, 1, 1, 2),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        let mut got = [f32::NAN; 2];
+        assert_eq!(cudaMemcpy(got.as_mut_ptr().cast(), d_c, 8, CudaMemcpyKind::DeviceToHost), CudaErrorT::CudaSuccess);
+        assert_eq!(got, [10.0, 14.0]);
+
+        let ptrs = |base: *mut c_void| [base as u64, (base as u64) + 4];
+        for (dst, src) in [(aa, ptrs(d_a)), (bb, ptrs(d_b)), (cc, ptrs(d_c))] {
+            assert_eq!(cudaMemcpy(dst, src.as_ptr().cast(), 16, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        }
+        assert_eq!(cudaMemcpy(d_c, c.as_ptr().cast(), 8, CudaMemcpyKind::HostToDevice), CudaErrorT::CudaSuccess);
+        assert_eq!(
+            cublasSgemmBatched(handle, CublasOperationT::CUBLAS_OP_N, CublasOperationT::CUBLAS_OP_N,
+                1, 1, 1, &alpha, aa as *const *const f32, 1, bb as *const *const f32, 1,
+                &beta, cc as *const *mut f32, 1, 2),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(cudaMemcpy(got.as_mut_ptr().cast(), d_c, 8, CudaMemcpyKind::DeviceToHost), CudaErrorT::CudaSuccess);
+        assert_eq!(got, [10.0, 14.0]);
+
+        for p in [d_a, d_b, d_c, aa, bb, cc] {
+            assert_eq!(cudaFree(p), CudaErrorT::CudaSuccess);
         }
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
     }
