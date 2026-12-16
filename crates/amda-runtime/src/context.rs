@@ -209,7 +209,19 @@ impl Runtime {
         } else {
             (None, Vec::new())
         };
-        let default_queue = self.backend.create_queue(device_index, 4096)?;
+        let default_queue = match self.backend.create_queue(device_index, 4096) {
+            Ok(queue) => queue,
+            Err(err) => {
+                // No queue can use these preallocations after creation fails.
+                if let Some(ring) = initial_ring {
+                    let _ = self.backend.free_vram(device_index, ring.base());
+                }
+                for signal in initial_signals {
+                    let _ = self.backend.destroy_signal(signal);
+                }
+                return Err(err.into());
+            }
+        };
         let memory = Arc::new(MemoryPool::new());
         if info.backend_name == "kfd" {
             let mut warm_ptrs = Vec::with_capacity(10);
