@@ -737,16 +737,21 @@ impl VmmRegistry {
 
     /// Unmaps `[va, va + size)` from the virtual address space.
     pub fn unmap(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
-        self.unmap_returning_segments(va, size).map(|_| ())
+        self.unmap_with_snapshots(va, size, |_, _| Ok(None))
     }
 
-    /// Unmaps `[va, va + size)` and returns `(va_start, size, handle, offset)` for each unmapped
-    /// segment whose physical handle remains live for future remapping.
-    pub(crate) fn unmap_returning_segments(
+    /// Runs `snapshot` for every live segment before changing mappings or physical shadows. The
+    /// state lock is held during reads so concurrent map, access, and release calls cannot
+    /// invalidate the segments before commit. The callback must not reenter this registry.
+    pub(crate) fn unmap_with_snapshots<F>(
         &self,
         va: u64,
         size: usize,
-    ) -> Result<Vec<(u64, usize, u64, usize)>, RuntimeError> {
+        mut snapshot: F,
+    ) -> Result<(), RuntimeError>
+    where
+        F: FnMut(u64, usize) -> Result<Option<Vec<u8>>, RuntimeError>,
+    {
         let gran_u64 = VMM_GRANULARITY as u64;
         if size == 0 || !va.is_multiple_of(gran_u64) || !size.is_multiple_of(VMM_GRANULARITY) {
             return Err(RuntimeError::InvalidArgument(
@@ -758,53 +763,56 @@ impl VmmRegistry {
             .ok_or_else(|| RuntimeError::InvalidArgument("VMM address overflow".to_owned()))?;
 
         let mut st = self.state.lock().expect("vmm registry lock");
-        Self::split_mapping_boundary(&mut st, va);
-        Self::split_mapping_boundary(&mut st, target_end);
-
-        let keys: Vec<u64> = st.mappings.range(va..target_end).map(|(&k, _)| k).collect();
-        if keys.is_empty() {
-            return Err(RuntimeError::InvalidArgument(
-                "VMM unmap range is not mapped".to_owned(),
-            ));
-        }
+        let mut segments = Vec::new();
         let mut cursor = va;
-        for &k in &keys {
-            let m = &st.mappings[&k];
-            if m.va_start != cursor {
+        while cursor < target_end {
+            let Some((_, m)) = st.mappings.range(..=cursor).next_back() else {
+                return Err(RuntimeError::InvalidArgument(
+                    "VMM unmap range is not mapped".to_owned(),
+                ));
+            };
+            let map_end = m.va_start.saturating_add(m.size as u64);
+            if cursor >= map_end {
                 return Err(RuntimeError::InvalidArgument(
                     "VMM unmap range contains unmapped gap".to_owned(),
                 ));
             }
-            cursor = m.va_start + m.size as u64;
-        }
-        if cursor != target_end {
-            return Err(RuntimeError::InvalidArgument(
-                "VMM unmap range is only partially mapped".to_owned(),
-            ));
+            let seg_end = map_end.min(target_end);
+            let seg_size = (seg_end - cursor) as usize;
+            let seg_offset = m.offset + (cursor - m.va_start) as usize;
+            segments.push((cursor, seg_size, m.handle, seg_offset));
+            cursor = seg_end;
         }
 
-        let mut segments = Vec::with_capacity(keys.len());
+        // A failed read leaves even the original mapping boundaries and reference counts intact.
+        let mut shadows = Vec::new();
+        for &(seg_va, seg_size, handle, seg_offset) in &segments {
+            if st.physical_handles.get(&handle).is_some_and(|phys| !phys.released) {
+                if let Some(bytes) = snapshot(seg_va, seg_size)? {
+                    if bytes.len() != seg_size {
+                        return Err(RuntimeError::InvalidArgument(
+                            "VMM snapshot size does not match mapped segment".to_owned(),
+                        ));
+                    }
+                    shadows.push((handle, seg_offset, bytes));
+                }
+            }
+        }
+
+        Self::split_mapping_boundary(&mut st, va);
+        Self::split_mapping_boundary(&mut st, target_end);
+        let keys: Vec<u64> = st.mappings.range(va..target_end).map(|(&k, _)| k).collect();
         for k in keys {
             if let Some(removed) = st.mappings.remove(&k) {
                 let mut should_remove_phys = false;
-                let mut keep_for_remap = false;
                 if let Some(phys) = st.physical_handles.get_mut(&removed.handle) {
                     phys.active_mappings = phys.active_mappings.saturating_sub(1);
                     if phys.released && phys.active_mappings == 0 {
                         should_remove_phys = true;
-                    } else if !phys.released {
-                        keep_for_remap = true;
                     }
                 }
                 if should_remove_phys {
                     st.physical_handles.remove(&removed.handle);
-                } else if keep_for_remap {
-                    segments.push((
-                        removed.va_start,
-                        removed.size,
-                        removed.handle,
-                        removed.offset,
-                    ));
                 }
             }
         }
@@ -814,24 +822,20 @@ impl VmmRegistry {
                 res.mapped_backing = None;
             }
         }
-        Ok(segments)
-    }
-
-    /// Writes snapshotted GPU bytes into `handle`'s host shadow buffer at `offset`.
-    pub(crate) fn write_shadow_slice(&self, handle: u64, offset: usize, src: &[u8]) {
-        let st = self.state.lock().expect("vmm registry lock");
-        let Some(phys) = st.physical_handles.get(&handle) else {
-            return;
-        };
-        let mut shadow = phys.shadow_data.lock().expect("vmm shadow lock");
-        if shadow.len() < phys.size {
-            shadow.resize(phys.size, 0u8);
-        }
-        if let Some(end) = offset.checked_add(src.len()) {
-            if let Some(dst) = shadow.get_mut(offset..end) {
-                dst.copy_from_slice(src);
+        for (handle, offset, bytes) in shadows {
+            if let Some(phys) = st.physical_handles.get(&handle) {
+                let mut shadow = phys.shadow_data.lock().expect("vmm shadow lock");
+                if shadow.len() < phys.size {
+                    shadow.resize(phys.size, 0u8);
+                }
+                if let Some(end) = offset.checked_add(bytes.len()) {
+                    if let Some(dst) = shadow.get_mut(offset..end) {
+                        dst.copy_from_slice(&bytes);
+                    }
+                }
             }
         }
+        Ok(())
     }
 
     /// Reads previously snapshotted bytes for `[offset, offset + size)` of `handle`, if any.

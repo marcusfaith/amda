@@ -791,17 +791,16 @@ impl Context {
     }
 
     /// Unmaps `[va, va + size)` from the context's VMM registry, snapshotting live GPU data
-    /// into each mapped physical handle's `shadow_data` via `copy_dtoh`.
+    /// into each mapped physical handle's `shadow_data` via `copy_dtoh`. A failed snapshot leaves
+    /// the mappings and shadows unchanged so callers can retry.
     pub fn vmm_unmap(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
-        let segments = self.vmm.unmap_returning_segments(va, size)?;
-        for (seg_va, seg_size, handle, seg_offset) in segments {
+        self.vmm.unmap_with_snapshots(va, size, |seg_va, seg_size| {
             let mut snapshot = vec![0u8; seg_size];
             self.backend
                 .copy_dtoh(self.device_index, &mut snapshot, seg_va)?;
-            self.vmm.write_shadow_slice(handle, seg_offset, &snapshot);
-        }
-        Ok(())
+            Ok(Some(snapshot))
+        })
     }
 
     /// Sets access permissions across mapped VMM range `[va, va + size)`.
