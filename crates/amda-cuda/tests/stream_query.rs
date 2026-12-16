@@ -166,6 +166,38 @@ fn query_completes_deferred_launch() {
     ok(cuStreamSynchronize(stream));
     assert_eq!(mock.stats().kernels_dispatched, before + 3);
     ok(cuStreamQuery(stream));
+    // Later writes and reads cannot pass a deferred batch, including when
+    // a query has transferred submission to the replay worker.
+    let read_word = |ptr| {
+        let mut word = 0u32;
+        ok(cuMemcpyDtoH_v2(from_mut(&mut word).cast(), ptr, 4));
+        word
+    };
+    for query in [false, true] {
+        for fill in 0..3 {
+            launch(null_mut());
+            if query {
+                assert_eq!(cuStreamQuery(null_mut()), CUDA_ERROR_NOT_READY);
+            }
+            match fill {
+                0 => ok(cuMemsetD8_v2(dst, 2, 4)),
+                1 => ok(cuMemsetD32_v2(dst, 0x02020202, 1)),
+                _ => assert_eq!(cudaMemset(dst as *mut _, 2, 4), CudaSuccess),
+            }
+            assert_eq!(read_word(dst), 0x02020202, "fill {fill}, query={query}");
+        }
+
+        // Use two buffers on the same mock device to test the runtime peer API.
+        launch(stream);
+        if query {
+            assert_eq!(cudaStreamQuery(stream), CudaErrorNotReady);
+        }
+        assert_eq!(
+            cudaMemcpyPeerAsync(src as *mut _, 0, dst as *const _, 0, 4, stream),
+            CudaSuccess
+        );
+        assert_eq!(read_word(src), 1, "peer copy, query={query}");
+    }
     ok(cuMemFree_v2(dst));
     ok(cuStreamDestroy_v2(stream));
     assert_eq!(cuStreamQuery(stream), CUDA_ERROR_INVALID_HANDLE);

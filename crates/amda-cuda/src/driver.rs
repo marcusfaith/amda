@@ -421,7 +421,7 @@ fn replay_pending_q4_gemm(p: PendingQ4GemmLaunch) -> Result<(), CUresult> {
     )
 }
 
-fn flush_deferred_stream(hStream: CUstream) -> Result<(), CUresult> {
+pub(crate) fn flush_deferred_stream(hStream: CUstream) -> Result<(), CUresult> {
     if let Some(state) = deferred_stream(canonical_stream_key(hStream)) {
         state.lock().expect("deferred stream lock").flush()?;
     }
@@ -2192,6 +2192,7 @@ pub extern "C" fn cuMemsetD8_v2(dstDevice: CUdeviceptr, uc: u8, N: usize) -> CUr
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let (_, ctx) = current_context()?;
+        flush_deferred_stream(core::ptr::null_mut())?;
         ctx.memset_d8(dstDevice, uc, N).map_err(map_runtime_err)
     })
 }
@@ -2206,6 +2207,7 @@ pub extern "C" fn cuMemsetD32_v2(dstDevice: CUdeviceptr, ui: c_uint, N: usize) -
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let (_, ctx) = current_context()?;
+        flush_deferred_stream(core::ptr::null_mut())?;
         ctx.memset_d32(dstDevice, ui, N).map_err(map_runtime_err)
     })
 }

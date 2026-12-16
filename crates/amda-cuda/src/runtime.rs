@@ -1178,6 +1178,9 @@ pub extern "C" fn cudaMemset(devPtr: *mut c_void, value: c_int, count: usize) ->
             Ok(c) => c,
             Err(e) => return e,
         };
+        if let Err(e) = crate::driver::flush_deferred_stream(core::ptr::null_mut()) {
+            return map_cu_result(e);
+        }
         memset_impl(&ctx, devPtr, value, count)
     })
 }
@@ -3095,6 +3098,9 @@ pub extern "C" fn cudaMemcpyPeerAsync(
         if dst.is_null() || src.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
+        if let Err(e) = crate::driver::flush_deferred_stream(stream as CUstream) {
+            return map_cu_result(e);
+        }
         let prev_dev = CURRENT_DEVICE.with(Cell::get);
         let src_ctx = match ensure_initialized_and_context(srcDevice as usize) {
             Ok(c) => c,
@@ -3105,8 +3111,9 @@ pub extern "C" fn cudaMemcpyPeerAsync(
             Err(e) => return map_cu_result(e),
         };
         let _ = ensure_initialized_and_context(prev_dev as usize);
-        let _ = src_ctx.synchronize();
-        let _ = dst_ctx.synchronize();
+        if let Err(e) = src_ctx.synchronize().and_then(|_| dst_ctx.synchronize()) {
+            return map_cu_result(map_runtime_err(e));
+        }
         match rt.copy_peer(
             dstDevice as usize,
             dst as u64,
