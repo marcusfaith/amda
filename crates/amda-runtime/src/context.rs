@@ -11,7 +11,7 @@ use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRA
 use crate::module::{
     pack_kernargs, FattnNativeTable, KernelFunction, LoadedModule, MmqNativeTable, MmvqNativeTable,
 };
-use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, Stream};
+use crate::stream::{acquire_pooled_signal, release_pooled_signal, Event, EventRetirement, Stream};
 use crate::trace::{
     format_hex_preview, profile_enabled, profile_now_us, record_profile_event, trace_enabled,
     trace_log,
@@ -57,6 +57,8 @@ pub struct TierStats {
 
 /// Top-level AMDA runtime owning the selected HAL backend and compiler driver.
 pub struct Runtime {
+    // Cross-context waits can outlive the context that recorded the event.
+    retired_signals: Arc<Mutex<EventRetirement>>,
     backend: Arc<dyn DeviceBackend>,
     compiler: Arc<Compiler>,
 }
@@ -104,6 +106,7 @@ impl Runtime {
 
         Ok(Self {
             backend,
+            retired_signals: Arc::default(),
             compiler: Arc::new(compiler),
         })
     }
@@ -112,6 +115,7 @@ impl Runtime {
     pub fn with_backend(backend: Arc<dyn DeviceBackend>) -> Self {
         Self {
             backend,
+            retired_signals: Arc::default(),
             compiler: Arc::new(Compiler::new()),
         }
     }
@@ -236,8 +240,9 @@ impl Runtime {
             default_queue,
             free_queues: Mutex::new(Vec::new()),
             dirty_queues: Arc::new(Mutex::new(HashSet::new())),
+            event_queues: Mutex::default(),
             signal_pool: Arc::new(Mutex::new(initial_signals)),
-            retired_signals: Mutex::new(Vec::new()),
+            retired_signals: Arc::clone(&self.retired_signals),
             kernel_tiers: Mutex::new(HashMap::new()),
             promoted_kernels: Mutex::new(HashMap::new()),
             promote_threshold: AtomicU64::new(promote_threshold_from_env()),
@@ -285,8 +290,11 @@ pub struct Context {
     /// Recycled non-default hardware queues kept alive across transient `create_stream`/`destroy_stream`.
     free_queues: Mutex<Vec<QueueId>>,
     dirty_queues: Arc<Mutex<HashSet<QueueId>>>,
+    // Event-only queues need a full fence before reuse, but must not cause
+    // flush_dirty_queues_except to block unrelated async launches on the host.
+    event_queues: Mutex<HashSet<QueueId>>,
     signal_pool: Arc<Mutex<Vec<SignalId>>>,
-    retired_signals: Mutex<Vec<SignalId>>,
+    retired_signals: Arc<Mutex<EventRetirement>>,
     kernel_tiers: Mutex<HashMap<KernelHandle, (u64, CompileTier)>>,
     promoted_kernels: Mutex<HashMap<KernelHandle, PromotedKernel>>,
     promote_threshold: AtomicU64,
@@ -346,10 +354,12 @@ impl Context {
         }
     }
 
-    /// Synchronizes and clears any queues with in-flight async graph AQL dispatches.
+    /// Synchronizes pending dispatches and event queues before reuse or a full fence.
     pub fn flush_dirty_queues(&self) -> Result<(), RuntimeError> {
+        let events = std::mem::take(&mut *self.event_queues.lock().expect("event queues lock"));
         let pending: Vec<QueueId> = {
             let mut dq = self.dirty_queues.lock().expect("dirty queues lock");
+            dq.extend(events);
             if dq.is_empty() {
                 return Ok(());
             }
@@ -1388,56 +1398,79 @@ impl Context {
 
     /// Synchronizes all prior work on `stream`.
     pub fn synchronize_stream(&self, stream: Stream) -> Result<(), RuntimeError> {
-        stream.synchronize_with_pool(&*self.backend, Some(&self.signal_pool))?;
-        self.dirty_queues
+        // Take only the marks preceding the fence. Concurrent submitters must
+        // keep their newer marks, including on a failed synchronization.
+        let q = stream.queue_id;
+        let had_events = self
+            .event_queues
+            .lock()
+            .expect("event queues lock")
+            .remove(&q);
+        let dirty = self
+            .dirty_queues
             .lock()
             .expect("dirty queues lock")
-            .remove(&stream.queue_id);
+            .remove(&q);
+        if let Err(e) = stream.synchronize_with_pool(&*self.backend, Some(&self.signal_pool)) {
+            if had_events {
+                self.event_queues
+                    .lock()
+                    .expect("event queues lock")
+                    .insert(q);
+            }
+            if dirty {
+                self.dirty_queues
+                    .lock()
+                    .expect("dirty queues lock")
+                    .insert(q);
+            }
+            return Err(e);
+        }
+        self.reclaim_event_signals();
         Ok(())
     }
 
     /// Synchronizes all work on the context's default stream and any dirty streams.
     pub fn synchronize(&self) -> Result<(), RuntimeError> {
-        self.default_stream()
-            .synchronize_with_pool(&*self.backend, Some(&self.signal_pool))?;
-        self.dirty_queues
-            .lock()
-            .expect("dirty queues lock")
-            .remove(&self.default_queue);
-        self.flush_dirty_queues()
+        self.synchronize_stream(self.default_stream())?;
+        self.flush_dirty_queues()?;
+        self.reclaim_event_signals();
+        Ok(())
     }
 
     /// Creates an HSA signal-backed event lazily (no signal allocated until `record_event`).
     pub fn create_event(&self, flags: u32) -> Result<Event, RuntimeError> {
-        Ok(Event::new_unrecorded(flags))
+        Ok(Event::with_retirement(
+            flags,
+            Arc::clone(&self.retired_signals),
+            Some(Arc::downgrade(&self.backend)),
+        ))
     }
 
-    /// Destroys an event, retiring any still-in-flight signal rather than freeing it under a live GPU.
+    fn reclaim_event_signals(&self) {
+        self.retired_signals
+            .lock()
+            .expect("event retirement lock")
+            .reclaim(&*self.backend, Some(&self.signal_pool));
+    }
+
+    /// Releases the handle immediately. Unfinished recordings and waits remain owned by the runtime.
     pub fn destroy_event(&self, event: Event) -> Result<(), RuntimeError> {
-        if let Some(sig) = event.take_signal_id() {
-            match self.backend.signal_load(sig) {
-                Ok(v) if v > 0 => {
-                    self.retired_signals
-                        .lock()
-                        .expect("retired signals lock")
-                        .push(sig);
-                }
-                _ => {
-                    self.backend.destroy_signal(sig)?;
-                }
-            }
-        }
+        event.check_backend(&*self.backend)?;
+        event.retire_into(&self.retired_signals);
+        self.reclaim_event_signals();
         Ok(())
     }
 
     /// Records `event` on `stream`.
     pub fn record_event(&self, event: &Event, stream: Option<Stream>) -> Result<(), RuntimeError> {
-        event.record_with_pool(
-            &*self.backend,
-            stream.unwrap_or_else(|| self.default_stream()),
-            Some(&self.signal_pool),
-            Some(&self.retired_signals),
-        )
+        let target = stream.unwrap_or_else(|| self.default_stream());
+        event.record_with_pool(&*self.backend, target, Some(&self.signal_pool))?;
+        self.event_queues
+            .lock()
+            .expect("event queues lock")
+            .insert(target.queue_id);
+        Ok(())
     }
 
     /// Waits for `event` completion.
@@ -1462,7 +1495,13 @@ impl Context {
         event: &Event,
     ) -> Result<(), RuntimeError> {
         let target = stream.unwrap_or_else(|| self.default_stream());
-        target.wait_event(&*self.backend, event)
+        if target.wait_event_with_pool(&*self.backend, event, Some(&self.signal_pool))? {
+            self.event_queues
+                .lock()
+                .expect("event queues lock")
+                .insert(target.queue_id);
+        }
+        Ok(())
     }
 
     /// Launches a kernel onto `stream` (or the default stream), converting CUDA `grid_dim`
@@ -2296,12 +2335,9 @@ impl Drop for Context {
                 let _ = self.backend.destroy_signal(sig);
             }
         }
-        if let Ok(mut ret) = self.retired_signals.lock() {
-            for sig in ret.drain(..) {
-                if self.backend.signal_load(sig).is_ok_and(|v| v <= 0) {
-                    let _ = self.backend.destroy_signal(sig);
-                }
-            }
+        if let Ok(mut retired) = self.retired_signals.lock() {
+            // A different context may still own a wait. Never drain unresolved dependencies.
+            retired.reclaim(&*self.backend, None);
         }
         if let Ok(mut fq) = self.free_queues.lock() {
             for qid in fq.drain(..) {

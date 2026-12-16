@@ -158,6 +158,12 @@ impl GlobalState {
         }
     }
 
+    fn remove_context(&mut self, id: usize) -> Option<Arc<Context>> {
+        // Retire event recordings while their context can still reap completions.
+        self.events.retain(|_, ev| ev.ctx_id != id);
+        self.contexts.remove(&id)
+    }
+
     fn alloc_handle(&mut self) -> usize {
         let id = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1).max(0x1001);
@@ -681,6 +687,7 @@ pub(crate) fn map_runtime_err(err: RuntimeError) -> CUresult {
 /// deterministic multi-GPU cluster tests (e.g. `8× Gfx942` virtual MI300X `amda-nccl` tests).
 pub fn install_cuda_runtime_override(custom_runtime: Option<Arc<Runtime>>) {
     let mut g = global().lock().expect("global lock");
+    g.events.clear();
     *g = GlobalState::new();
     g.runtime = custom_runtime;
     CTX_STACK.with(|st| st.borrow_mut().clear());
@@ -869,7 +876,15 @@ pub fn graph_exec_alias_stats(hGraphExec: CUgraphExec) -> Option<AliasStats> {
 
 pub(crate) fn reset_device_contexts(dev: usize) -> Result<(), CUresult> {
     let mod_ids: Vec<CUmodule> = {
-        let g = global().lock().expect("global lock");
+        let mut g = global().lock().expect("global lock");
+        let GlobalState {
+            contexts, events, ..
+        } = &mut *g;
+        events.retain(|_, ev| {
+            contexts
+                .get(&ev.ctx_id)
+                .is_some_and(|c| c.device_index() != dev)
+        });
         g.modules
             .iter()
             .filter_map(|(&id, m)| {
@@ -1503,7 +1518,7 @@ pub extern "C" fn cuCtxDestroy_v2(ctx: CUcontext) -> CUresult {
         }
         let id = ctx as usize;
         let mut g = global().lock().expect("global lock");
-        if g.contexts.remove(&id).is_none() {
+        if g.remove_context(id).is_none() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
         let primary_devs: Vec<usize> = g
@@ -1747,7 +1762,7 @@ pub extern "C" fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult {
         if *rc == 0 {
             g.primary_ctx_refcounts.remove(&dev_idx);
             if let Some(ctx_id) = g.primary_contexts.remove(&dev_idx) {
-                g.contexts.remove(&ctx_id);
+                g.remove_context(ctx_id);
                 remove_ctx_from_stack(ctx_id);
             }
         }
@@ -3571,7 +3586,9 @@ pub extern "C" fn cuStreamWaitEvent(
             .get(&(hEvent as usize))
             .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
         let (ctx, stream) = if is_default_stream(hStream) {
-            if let Some(cap) = g.default_stream_captures.get(&ev.ctx_id) {
+            // A cross-context wait belongs to the consumer's queue and capture.
+            let consumer = current_ctx_id().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            if let Some(cap) = g.default_stream_captures.get(&consumer) {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
                 }
@@ -3579,7 +3596,7 @@ pub extern "C" fn cuStreamWaitEvent(
             }
             let ctx = g
                 .contexts
-                .get(&ev.ctx_id)
+                .get(&consumer)
                 .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
             (ctx, None)
         } else {
@@ -3616,6 +3633,13 @@ pub extern "C" fn cuEventCreate(phEvent: *mut CUevent, flags: c_uint) -> CUresul
         let (ctx_id, ctx) = current_context()?;
         let event = ctx.create_event(flags).map_err(map_runtime_err)?;
         let mut g = global().lock().expect("global lock");
+        if !g
+            .contexts
+            .get(&ctx_id)
+            .is_some_and(|live| Arc::ptr_eq(live, &ctx))
+        {
+            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+        }
         let id = g.alloc_handle();
         g.events.insert(id, StoredEvent { ctx_id, event });
         unsafe {
@@ -3665,6 +3689,9 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
             .get(&ev.ctx_id)
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
         let stream = if is_default_stream(hStream) {
+            if current_ctx_id() != Some(ev.ctx_id) {
+                return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+            }
             if let Some(cap) = g.default_stream_captures.get(&ev.ctx_id) {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
@@ -3678,6 +3705,9 @@ pub extern "C" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult 
                 .streams
                 .get(&(hStream as usize))
                 .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            if st.ctx_id != ev.ctx_id {
+                return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
+            }
             if let Some(cap) = st.capture.as_ref() {
                 if cap.invalidated {
                     return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
@@ -3705,8 +3735,16 @@ pub extern "C" fn cuEventSynchronize(hEvent: CUevent) -> CUresult {
         let ctx = g
             .contexts
             .get(&ev.ctx_id)
+            .cloned()
             .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
-        ctx.synchronize_event(&ev.event).map_err(map_runtime_err)
+        let recording = ev.event.snapshot();
+        drop(g);
+        if let Some(recording) = recording {
+            recording
+                .synchronize(ctx.backend().as_ref())
+                .map_err(map_runtime_err)?;
+        }
+        Ok(())
     })
 }
 
