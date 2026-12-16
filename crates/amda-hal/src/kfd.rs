@@ -1468,6 +1468,250 @@ pub fn device_info_from_kfd(index: usize, props: &KfdNodeProps) -> Result<Device
     })
 }
 
+// The packet processor can release an AQL ring slot before its dispatch
+// finishes. Only a completed barrier can certify the queue's submitted tail.
+#[cfg(any(target_os = "linux", test))]
+mod queue_progress {
+    use super::{aql_ring_has_space, HalError};
+    use crate::aql::{encode_aql_header, AqlPacketType, BarrierAndPacket, FenceScope};
+    use crate::backend::{DeviceBackend, SignalId};
+    use std::sync::{Mutex, TryLockError};
+
+    const FENCE_HEADER: u16 = encode_aql_header(
+        AqlPacketType::BarrierAnd,
+        true,
+        FenceScope::System,
+        FenceScope::System,
+    );
+
+    #[derive(Default)]
+    pub(super) struct Progress {
+        pub(super) tail: u64,
+        completed: u64,
+        // One private signal per queried queue, plus the tail it covers.
+        pub(super) probe: Option<(SignalId, u64)>,
+        // Only the runtime owning the signal may confirm this barrier.
+        last_fence: Option<SignalId>,
+    }
+
+    impl Progress {
+        pub(super) fn published(&mut self, packets: &[[u8; 64]]) {
+            let last = packets.last().expect("nonempty AQL batch");
+            self.tail = self.tail.wrapping_add(packets.len() as u64);
+            self.last_fence = if u16::from_le_bytes([last[0], last[1]]) == FENCE_HEADER {
+                let id = BarrierAndPacket::from_bytes(last).completion_signal;
+                (id != 0).then_some(SignalId(id))
+            } else {
+                None
+            };
+        }
+
+        pub(super) fn fence_completed(&mut self, signal: SignalId) {
+            if self.last_fence == Some(signal) {
+                self.completed = self.tail;
+                self.last_fence = None;
+            }
+        }
+    }
+
+    fn probe_done(backend: &dyn DeviceBackend, signal: SignalId) -> Result<bool, HalError> {
+        match backend.signal_load(signal)? {
+            0 => Ok(true),
+            1 => Ok(false),
+            value => Err(HalError::ExecutionError(format!(
+                "unexpected AQL queue probe signal value {value}"
+            ))),
+        }
+    }
+
+    pub(super) fn query(
+        progress: &Mutex<Progress>,
+        backend: &dyn DeviceBackend,
+        capacity: usize,
+        read_index: impl FnOnce() -> u64,
+        publish: impl FnOnce(u64, &[[u8; 64]]),
+    ) -> Result<bool, HalError> {
+        let mut state = match progress.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(HalError::KfdError("poisoned AQL queue lock".to_owned()))
+            }
+        };
+        if state.completed == state.tail {
+            return Ok(true);
+        }
+        if let Some((signal, end)) = state.probe {
+            if !probe_done(backend, signal)? {
+                return Ok(false);
+            }
+            if end == state.tail {
+                state.completed = end;
+                return Ok(true);
+            }
+        }
+        // Never enter the normal submit path's queue-full watchdog loop.
+        if !aql_ring_has_space(state.tail, read_index(), capacity) {
+            return Ok(false);
+        }
+        let signal = if let Some((signal, _)) = state.probe {
+            backend.signal_store(signal, 1)?;
+            signal
+        } else {
+            backend.create_signal(1)?
+        };
+        let packet = BarrierAndPacket {
+            header: FENCE_HEADER,
+            reserved0: 0,
+            reserved1: 0,
+            dep_signal: [0; 5],
+            reserved2: 0,
+            completion_signal: signal.0,
+        }
+        .to_bytes();
+        let batch = core::slice::from_ref(&packet);
+        publish(state.tail, batch);
+        state.published(batch);
+        // Retain the signal even if the following load fails. It may be in use.
+        state.probe = Some((signal, state.tail));
+        probe_done(backend, signal)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::mock::MockBackend;
+        use amda_elf::IsaTarget;
+
+        const WORK: [u8; 64] = {
+            let mut packet = [0; 64];
+            packet[0] = AqlPacketType::KernelDispatch as u8;
+            packet
+        };
+
+        #[test]
+        fn idle_full_and_contended_queues_do_not_publish() {
+            let backend = MockBackend::with_isa(IsaTarget::Gfx1151);
+            let state = Mutex::new(Progress::default());
+            let poll = || {
+                query(
+                    &state,
+                    &backend,
+                    2,
+                    || 0,
+                    |_, _| panic!("unexpected marker"),
+                )
+            };
+            assert!(poll().unwrap());
+            {
+                let mut writer = state.lock().unwrap();
+                writer.published(&[WORK, WORK]);
+                assert!(!poll().unwrap());
+            }
+            assert!(!poll().unwrap());
+            assert!(state.lock().unwrap().probe.is_none());
+        }
+
+        #[test]
+        fn delayed_marker_is_reused_only_after_completion_and_covers_its_own_tail() {
+            let backend = MockBackend::with_isa(IsaTarget::Gfx1151);
+            let state = Mutex::new(Progress::default());
+            state.lock().unwrap().published(&[WORK]);
+            let mut sent = Vec::new();
+            let mut poll = || {
+                query(
+                    &state,
+                    &backend,
+                    16,
+                    || 0,
+                    |idx, batch| {
+                        assert_eq!(batch.len(), 1);
+                        let packet = BarrierAndPacket::from_bytes(&batch[0]);
+                        assert_eq!(packet.header, 0x1503);
+                        assert_eq!(packet.dep_signal, [0; 5]);
+                        let signal = SignalId(packet.completion_signal);
+                        assert_eq!(backend.signal_load(signal).unwrap(), 1);
+                        sent.push((idx, signal));
+                    },
+                )
+                .unwrap()
+            };
+            assert!(!poll());
+            let (signal, end) = state.lock().unwrap().probe.unwrap();
+            assert_eq!(end, 2);
+            assert!(!poll());
+            state.lock().unwrap().published(&[WORK, WORK]);
+            assert!(!poll());
+            backend.signal_store(signal, 0).unwrap();
+            assert!(!poll(), "the first marker predates the newer batch");
+            assert!(!poll());
+            backend.signal_store(signal, 0).unwrap();
+            assert!(poll());
+            assert!(poll());
+            assert_eq!(sent, [(1, signal), (4, signal)]);
+        }
+
+        #[test]
+        fn completed_stream_fence_must_match_the_current_tail() {
+            let backend = MockBackend::with_isa(IsaTarget::Gfx1151);
+            let state = Mutex::new(Progress::default());
+            let mut barrier = [0u8; 64];
+            barrier[..2].copy_from_slice(&0x1503u16.to_le_bytes());
+            barrier[56..].copy_from_slice(&42u64.to_le_bytes());
+            let mut writer = state.lock().unwrap();
+            writer.published(&[barrier]);
+            writer.fence_completed(SignalId(41));
+            assert_ne!(writer.completed, writer.tail);
+            writer.published(&[WORK]);
+            writer.fence_completed(SignalId(42));
+            assert_ne!(writer.completed, writer.tail);
+            writer.published(&[barrier]);
+            writer.fence_completed(SignalId(42));
+            drop(writer);
+            assert!(query(&state, &backend, 8, || 0, |_, _| unreachable!()).unwrap());
+            state.lock().unwrap().published(&[WORK]);
+            assert!(query(
+                &state,
+                &backend,
+                8,
+                || 4,
+                |_, batch| {
+                    let marker = BarrierAndPacket::from_bytes(&batch[0]);
+                    backend
+                        .signal_store(SignalId(marker.completion_signal), 0)
+                        .unwrap();
+                }
+            )
+            .unwrap());
+            assert!(state.lock().unwrap().probe.is_some());
+        }
+
+        #[test]
+        fn failed_probe_read_keeps_the_submitted_marker() {
+            let backend = MockBackend::with_isa(IsaTarget::Gfx1151);
+            let state = Mutex::new(Progress::default());
+            state.lock().unwrap().published(&[WORK]);
+            let result = query(
+                &state,
+                &backend,
+                8,
+                || 0,
+                |_, batch| {
+                    let marker = BarrierAndPacket::from_bytes(&batch[0]);
+                    backend
+                        .destroy_signal(SignalId(marker.completion_signal))
+                        .unwrap();
+                },
+            );
+            assert!(matches!(result, Err(HalError::InvalidHandle(_))));
+            let marker = state.lock().unwrap().probe.unwrap();
+            let retry = query(&state, &backend, 8, || 0, |_, _| unreachable!());
+            assert_eq!(result, retry);
+            assert_eq!(state.lock().unwrap().probe, Some(marker));
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
@@ -1575,7 +1819,48 @@ pub mod linux {
         doorbell_page_host: usize,
         doorbell_mmap_len: usize,
         doorbell_offset_in_page: usize,
-        write_idx: Mutex<u64>,
+        progress: Mutex<queue_progress::Progress>,
+    }
+
+    impl KfdQueue {
+        fn validate_mappings(&self) -> Result<(), HalError> {
+            if self.ring_host == 0
+                || self.wptr_host == 0
+                || self.rptr_host == 0
+                || self.doorbell_page_host == 0
+            {
+                return Err(HalError::KfdError(
+                    "KFD queue pointers not mapped".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn read_index(&self) -> u64 {
+            // The queue map read guard keeps these mappings alive.
+            unsafe { &*(self.rptr_host as *const AtomicU64) }.load(Ordering::Acquire)
+        }
+
+        // Both callers hold the writer lock and have checked ring capacity.
+        fn publish(&self, idx: u64, packets: &[[u8; 64]]) {
+            unsafe {
+                for (i, pkt) in packets.iter().enumerate() {
+                    let slot_idx = idx.wrapping_add(i as u64) as usize & (self.ring_cap - 1);
+                    let slot_ptr = (self.ring_host as *mut u8).add(slot_idx * 64);
+                    let hdr_atom = &*(slot_ptr as *const AtomicU16);
+                    hdr_atom.store(1u16.to_le(), Ordering::Release);
+                    core::ptr::copy_nonoverlapping(pkt[2..64].as_ptr(), slot_ptr.add(2), 62);
+                    let header = u16::from_le_bytes([pkt[0], pkt[1]]);
+                    hdr_atom.store(header, Ordering::Release);
+                }
+                let new_idx = idx.wrapping_add(packets.len() as u64);
+                let wptr = &*(self.wptr_host as *const AtomicU64);
+                wptr.store(new_idx, Ordering::Release);
+                fence(Ordering::SeqCst);
+                let doorbell = (self.doorbell_page_host + self.doorbell_offset_in_page) as *mut u64;
+                core::ptr::write_volatile(doorbell, new_idx.wrapping_sub(1));
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -4046,7 +4331,7 @@ pub mod linux {
                     doorbell_page_host: db_ptr as usize,
                     doorbell_mmap_len,
                     doorbell_offset_in_page: in_page_off,
-                    write_idx: Mutex::new(0),
+                    progress: Mutex::new(queue_progress::Progress::default()),
                 },
             );
             Ok(QueueId(id))
@@ -4064,12 +4349,22 @@ pub mod linux {
                 queue_id: q.kfd_queue_id,
                 pad: 0,
             };
-            unsafe {
+            let rc = unsafe {
                 ioctl(
                     self.kfd_fd,
                     c_ulong::from(AMDKFD_IOC_DESTROY_QUEUE),
                     &d_args as *const KfdIoctlDestroyQueueArgs as *mut c_void,
-                );
+                )
+            };
+            if rc < 0 {
+                // The queue may still write to its private probe and ring.
+                let err = std::io::Error::last_os_error();
+                self.queues.write().expect("queues write lock").insert(queue.0, q);
+                return Err(HalError::KfdError(format!(
+                    "AMDKFD_IOC_DESTROY_QUEUE failed ({err})"
+                )));
+            }
+            unsafe {
                 if q.doorbell_page_host != 0 {
                     munmap(q.doorbell_page_host as *mut c_void, q.doorbell_mmap_len);
                 }
@@ -4078,7 +4373,42 @@ pub mod linux {
             let _ = self.free_kfd_buffer(q.gpu_va_ptrs);
             let _ = self.free_kfd_buffer(q.gpu_va_eop);
             let _ = self.free_kfd_buffer(q.gpu_va_ctx);
+            if let Some((signal, _)) = q.progress.into_inner().expect("queue wptr lock").probe {
+                self.destroy_signal(signal)?;
+            }
             Ok(())
+        }
+
+        fn query_queue(&self, queue: QueueId) -> Result<bool, HalError> {
+            let queues = match self.queues.try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(HalError::KfdError("poisoned KFD queues lock".to_owned()))
+                }
+            };
+            let q = queues
+                .get(&queue.0)
+                .ok_or(HalError::InvalidHandle("KFD queue"))?;
+            q.validate_mappings()?;
+            queue_progress::query(
+                &q.progress,
+                self,
+                q.ring_cap,
+                || q.read_index(),
+                |idx, packets| q.publish(idx, packets),
+            )
+        }
+
+        fn queue_fence_completed(&self, queue: QueueId, signal: SignalId) {
+            // Contention only loses an optimization. A later query can probe.
+            if let Ok(queues) = self.queues.try_read() {
+                if let Some(q) = queues.get(&queue.0) {
+                    if let Ok(mut state) = q.progress.try_lock() {
+                        state.fence_completed(signal);
+                    }
+                }
+            }
         }
 
         fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
@@ -4515,31 +4845,18 @@ pub mod linux {
             let q = guard
                 .get(&queue.0)
                 .ok_or(HalError::InvalidHandle("KFD queue"))?;
-            if q.ring_host == 0
-                || q.wptr_host == 0
-                || q.rptr_host == 0
-                || q.doorbell_page_host == 0
-            {
-                return Err(HalError::KfdError(
-                    "KFD queue pointers not mapped".to_owned(),
-                ));
-            }
-
-            let mut w_guard = q.write_idx.lock().expect("queue wptr lock");
-            let rptr_atom = unsafe { &*(q.rptr_host as *const AtomicU64) };
-            let wptr_atom = unsafe { &*(q.wptr_host as *const AtomicU64) };
-            let doorbell_ptr = (q.doorbell_page_host + q.doorbell_offset_in_page) as *mut u64;
-
+            q.validate_mappings()?;
+            let mut progress = q.progress.lock().expect("queue wptr lock");
             let mut offset = 0usize;
             while offset < packets.len() {
-                let idx = *w_guard;
-                let mut rptr = rptr_atom.load(Ordering::Acquire);
+                let idx = progress.tail;
+                let mut rptr = q.read_index();
                 if !aql_ring_has_space(idx, rptr, q.ring_cap) {
                     let start = Instant::now();
                     let timeout = Duration::from_millis(self.watchdog_ms);
                     let mut spins = 0u32;
                     loop {
-                        rptr = rptr_atom.load(Ordering::Acquire);
+                        rptr = q.read_index();
                         if aql_ring_has_space(idx, rptr, q.ring_cap) {
                             break;
                         }
@@ -4563,24 +4880,9 @@ pub mod linux {
                 let used = usize::try_from(idx.wrapping_sub(rptr)).unwrap_or(q.ring_cap);
                 let avail = q.ring_cap.saturating_sub(used).max(1);
                 let batch_len = (packets.len() - offset).min(avail);
-                unsafe {
-                    for i in 0..batch_len {
-                        let pkt = &packets[offset + i];
-                        let slot_idx = ((idx + i as u64) as usize) & (q.ring_cap - 1);
-                        let slot_ptr = (q.ring_host as *mut u8).add(slot_idx * 64);
-                        let hdr_atom = &*(slot_ptr as *const AtomicU16);
-                        hdr_atom.store(1u16.to_le(), Ordering::Release);
-                        core::ptr::copy_nonoverlapping(pkt[2..64].as_ptr(), slot_ptr.add(2), 62);
-                        let header = u16::from_le_bytes([pkt[0], pkt[1]]);
-                        hdr_atom.store(header, Ordering::Release);
-                    }
-                    let new_idx = idx + batch_len as u64;
-                    wptr_atom.store(new_idx, Ordering::Release);
-                    fence(Ordering::SeqCst);
-                    // Ring the 64-bit KFD doorbell once with the dispatch_id of the final packet in this batch.
-                    core::ptr::write_volatile(doorbell_ptr, new_idx - 1);
-                    *w_guard = new_idx;
-                }
+                let batch = &packets[offset..offset + batch_len];
+                q.publish(idx, batch);
+                progress.published(batch);
                 offset += batch_len;
             }
             Ok(())
@@ -4784,6 +5086,14 @@ pub mod linux {
 
         fn destroy_queue(&self, queue: QueueId) -> Result<(), HalError> {
             self.0.destroy_queue(queue)
+        }
+
+        fn query_queue(&self, queue: QueueId) -> Result<bool, HalError> {
+            self.0.query_queue(queue)
+        }
+
+        fn queue_fence_completed(&self, queue: QueueId, signal: SignalId) {
+            self.0.queue_fence_completed(queue, signal)
         }
 
         fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {

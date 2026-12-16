@@ -282,6 +282,7 @@ pub(crate) fn host_alloc_zero_copy(
 }
 
 pub(crate) fn host_free_zero_copy(ptr: *mut c_void) -> Result<(), CUresult> {
+    crate::driver::flush_all_deferred_streams()?;
     let addr = ptr as usize;
     let entry = pinned_host_allocs()
         .lock()
@@ -341,6 +342,7 @@ pub(crate) fn host_unregister_zero_copy(ptr: *mut c_void) -> Result<(), CUresult
     if ptr.is_null() {
         return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
     }
+    crate::driver::flush_all_deferred_streams()?;
     let entry = registered_host_ranges()
         .lock()
         .expect("registered host ranges lock")
@@ -892,6 +894,9 @@ pub extern "C" fn cudaDeviceReset() -> CudaErrorT {
             Ok(c) => c,
             Err(e) => return e,
         };
+        if let Err(e) = crate::driver::flush_current_context() {
+            return map_cu_result(e);
+        }
         if ctx.synchronize().is_err() {
             return CudaErrorT::CudaErrorLaunchFailure;
         }
@@ -1354,6 +1359,9 @@ pub extern "C" fn cudaDeviceSynchronize() -> CudaErrorT {
         if invalidate_device_captures(dev) {
             return CudaErrorT::CudaErrorStreamCaptureUnsupported;
         }
+        if let Err(e) = crate::driver::flush_current_context() {
+            return map_cu_result(e);
+        }
         match ctx.synchronize() {
             Ok(()) => CudaErrorT::CudaSuccess,
             Err(_) => CudaErrorT::CudaErrorLaunchFailure,
@@ -1617,8 +1625,11 @@ pub extern "C" fn cudaStreamAttachMemAsync(
 #[no_mangle]
 pub extern "C" fn cudaStreamQuery(stream: CudaStreamT) -> CudaErrorT {
     rt_try(|| {
-        if let Err(e) = ensure_runtime_ctx() {
-            return e;
+        let Ok(device) = usize::try_from(CURRENT_DEVICE.get()) else {
+            return CudaErrorT::CudaErrorInvalidDevice;
+        };
+        if let Err(e) = crate::driver::ensure_query_context(device) {
+            return map_cu_result(e);
         }
         map_cu_result(cuStreamQuery(stream as CUstream))
     })

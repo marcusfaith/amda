@@ -117,6 +117,15 @@ pub trait DeviceBackend: Send + Sync {
     /// Destroys a previously created AQL queue.
     fn destroy_queue(&self, queue: QueueId) -> Result<(), HalError>;
 
+    /// Returns true only once all prior work on this queue has completed.
+    /// A backend without a nonblocking completion check must not guess readiness.
+    fn query_queue(&self, _queue: QueueId) -> Result<bool, HalError> {
+        Err(HalError::UnsupportedOnOs("queue completion queries unavailable"))
+    }
+
+    /// Called after a stream's private barrier has completed and before signal reuse.
+    fn queue_fence_completed(&self, _queue: QueueId, _signal: SignalId) {}
+
     /// Creates a hardware synchronization signal initialized to `initial_value`.
     fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError>;
 

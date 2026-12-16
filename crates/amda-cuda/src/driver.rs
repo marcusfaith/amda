@@ -191,17 +191,91 @@ struct PendingQ4GemmLaunch {
     c_elems: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DeferredStreamFusion {
     pending_q4_gemm: Option<PendingQ4GemmLaunch>,
     pending_dequant: Option<PendingRawLaunch>,
     pending_f32_to_f16: Option<PendingRawLaunch>,
 }
 
-static DEFERRED_FUSION: OnceLock<Mutex<HashMap<usize, DeferredStreamFusion>>> = OnceLock::new();
+impl DeferredStreamFusion {
+    fn replay(self) -> Result<(), CUresult> {
+        if let Some(p) = self.pending_q4_gemm {
+            replay_pending_q4_gemm(p)?;
+        }
+        if let Some(p) = self.pending_dequant {
+            replay_pending_raw(p)?;
+        }
+        if let Some(p) = self.pending_f32_to_f16 {
+            replay_pending_raw(p)?;
+        }
+        Ok(())
+    }
+}
 
-fn deferred_fusion_map() -> &'static Mutex<HashMap<usize, DeferredStreamFusion>> {
+#[derive(Default)]
+struct DeferredStream {
+    pending: DeferredStreamFusion,
+    replay: Option<std::thread::JoinHandle<Result<(), CUresult>>>,
+    replay_error: Option<CUresult>,
+}
+
+impl DeferredStream {
+    // Stream-ordered calls must see the previous batch submitted before proceeding.
+    // Never wait with the global handle table or deferred stream map locked.
+    fn finish_replay(&mut self) -> Result<(), CUresult> {
+        if let Some(error) = self.replay_error.take() {
+            return Err(error);
+        }
+        if let Some(job) = self.replay.take() {
+            job.join().map_err(|_| CUresult::CUDA_ERROR_UNKNOWN)??;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), CUresult> {
+        self.finish_replay()?;
+        std::mem::take(&mut self.pending).replay()
+    }
+
+    fn poll(&mut self) -> Result<bool, CUresult> {
+        if self.replay.as_ref().is_some_and(|job| !job.is_finished()) {
+            return Ok(false);
+        }
+        self.finish_replay()?;
+        if self.pending.pending_q4_gemm.is_none()
+            && self.pending.pending_dequant.is_none()
+            && self.pending.pending_f32_to_f16.is_none()
+        {
+            return Ok(true);
+        }
+
+        // Replay can block in the launch path (e.g. profiling or a full ring).
+        // Submit at most one job per stream, and retain the batch if spawn fails.
+        let batch = self.pending.clone();
+        let job = std::thread::Builder::new()
+            .name("amda-stream-replay".into())
+            .spawn(move || batch.replay())
+            .map_err(|_| CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
+        self.pending = DeferredStreamFusion::default();
+        self.replay = Some(job);
+        Ok(false)
+    }
+}
+
+type DeferredStreams = HashMap<usize, Arc<Mutex<DeferredStream>>>;
+static DEFERRED_FUSION: OnceLock<Mutex<DeferredStreams>> = OnceLock::new();
+
+fn deferred_fusion_map() -> &'static Mutex<DeferredStreams> {
     DEFERRED_FUSION.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn deferred_stream(key: usize) -> Option<Arc<Mutex<DeferredStream>>> {
+    deferred_fusion_map().lock().expect("deferred fusion lock").get(&key).cloned()
+}
+
+fn deferred_entry(key: usize) -> Arc<Mutex<DeferredStream>> {
+    deferred_fusion_map().lock().expect("deferred fusion lock").entry(key).or_default().clone()
 }
 
 fn q4_cublas_fusion_enabled() -> bool {
@@ -210,7 +284,9 @@ fn q4_cublas_fusion_enabled() -> bool {
 
 fn canonical_stream_key(hStream: CUstream) -> usize {
     if is_default_stream(hStream) {
-        0
+        // Context and stream handles share one allocator. Default-stream aliases
+        // share a queue within a context, never across unrelated contexts.
+        current_ctx_id().unwrap_or(0)
     } else {
         hStream as usize
     }
@@ -346,48 +422,48 @@ fn replay_pending_q4_gemm(p: PendingQ4GemmLaunch) -> Result<(), CUresult> {
 }
 
 fn flush_deferred_stream(hStream: CUstream) -> Result<(), CUresult> {
-    let key = canonical_stream_key(hStream);
-    let (q4, deq, f32_f16) = {
-        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
-        let Some(entry) = map.get_mut(&key) else {
-            return Ok(());
-        };
-        (
-            entry.pending_q4_gemm.take(),
-            entry.pending_dequant.take(),
-            entry.pending_f32_to_f16.take(),
-        )
-    };
-    if let Some(p) = q4 {
-        replay_pending_q4_gemm(p)?;
-    }
-    if let Some(p) = deq {
-        replay_pending_raw(p)?;
-    }
-    if let Some(p) = f32_f16 {
-        replay_pending_raw(p)?;
+    if let Some(state) = deferred_stream(canonical_stream_key(hStream)) {
+        state.lock().expect("deferred stream lock").flush()?;
     }
     Ok(())
 }
 
-fn flush_all_deferred_streams() -> Result<(), CUresult> {
-    let drained: Vec<DeferredStreamFusion> = {
-        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
-        if map.is_empty() {
-            return Ok(());
+// A query may have started replay while these handles were still live. Join
+// outside the handle-table lock: the worker resolves its function and stream.
+fn flush_deferred_context(id: usize, retire: bool) -> Result<(), CUresult> {
+    let keys = {
+        let g = global().lock().expect("global lock");
+        if !g.contexts.contains_key(&id) {
+            return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
         }
-        map.drain().map(|(_, v)| v).collect()
+        std::iter::once(id)
+            .chain(g.streams.iter().filter_map(|(&key, s)| (s.ctx_id == id).then_some(key)))
+            .collect::<Vec<_>>()
     };
-    for mut entry in drained {
-        if let Some(p) = entry.pending_q4_gemm.take() {
-            replay_pending_q4_gemm(p)?;
+    for key in keys {
+        if let Some(state) = deferred_stream(key) {
+            state.lock().expect("deferred stream lock").flush()?;
+            if retire {
+                deferred_fusion_map().lock().expect("deferred fusion lock").remove(&key);
+            }
         }
-        if let Some(p) = entry.pending_dequant.take() {
-            replay_pending_raw(p)?;
-        }
-        if let Some(p) = entry.pending_f32_to_f16.take() {
-            replay_pending_raw(p)?;
-        }
+    }
+    Ok(())
+}
+
+pub(crate) fn flush_current_context() -> Result<(), CUresult> {
+    flush_deferred_context(current_ctx_id().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?, false)
+}
+
+pub(crate) fn flush_all_deferred_streams() -> Result<(), CUresult> {
+    let streams: Vec<_> = deferred_fusion_map()
+        .lock()
+        .expect("deferred fusion lock")
+        .values()
+        .cloned()
+        .collect();
+    for state in streams {
+        state.lock().expect("deferred stream lock").flush()?;
     }
     Ok(())
 }
@@ -412,33 +488,39 @@ pub extern "C" fn amda_take_deferred_q4_0_gemm_inputs(
     let mut q4_src = 0u64;
     let mut b_f32_src = 0u64;
 
-    {
-        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
-        if let Some(entry) = map.get_mut(&key) {
-            flush_list.0 = entry.pending_q4_gemm.take();
-            if q4_cublas_fusion_enabled() && a_f16 != 0 && a_elems != 0 {
-                if let Some(deq) = entry.pending_dequant.take() {
-                    if deq.dst_ptr == a_f16 && deq.elem_count == a_elems {
-                        q4_src = deq.src_ptr;
-                        matched = true;
-                        if let Some(conv) = entry.pending_f32_to_f16.take() {
-                            if b_f16 != 0 && conv.dst_ptr == b_f16 && conv.elem_count == b_elems {
-                                b_f32_src = conv.src_ptr;
-                            } else {
-                                flush_list.2 = Some(conv);
-                            }
+    let state = deferred_stream(key);
+    let mut guard = state.as_ref().map(|s| s.lock().expect("deferred stream lock"));
+    if let Some(state) = guard.as_mut() {
+        if let Err(error) = state.finish_replay() {
+            // This fusion hook only returns a boolean. Let the next CUDA call
+            // report the launch error rather than treating it as a cache miss.
+            state.replay_error = Some(error);
+            return 0;
+        }
+        let entry = &mut state.pending;
+        flush_list.0 = entry.pending_q4_gemm.take();
+        if q4_cublas_fusion_enabled() && a_f16 != 0 && a_elems != 0 {
+            if let Some(deq) = entry.pending_dequant.take() {
+                if deq.dst_ptr == a_f16 && deq.elem_count == a_elems {
+                    q4_src = deq.src_ptr;
+                    matched = true;
+                    if let Some(conv) = entry.pending_f32_to_f16.take() {
+                        if b_f16 != 0 && conv.dst_ptr == b_f16 && conv.elem_count == b_elems {
+                            b_f32_src = conv.src_ptr;
+                        } else {
+                            flush_list.2 = Some(conv);
                         }
-                    } else {
-                        flush_list.1 = Some(deq);
-                        flush_list.2 = entry.pending_f32_to_f16.take();
                     }
                 } else {
+                    flush_list.1 = Some(deq);
                     flush_list.2 = entry.pending_f32_to_f16.take();
                 }
             } else {
-                flush_list.1 = entry.pending_dequant.take();
                 flush_list.2 = entry.pending_f32_to_f16.take();
             }
+        } else {
+            flush_list.1 = entry.pending_dequant.take();
+            flush_list.2 = entry.pending_f32_to_f16.take();
         }
     }
 
@@ -504,19 +586,20 @@ pub extern "C" fn amda_submit_deferred_q4_0_gemm(
             Err(e) => e as c_int,
         };
     }
-    let prev = {
-        let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
-        let entry = map.entry(canonical_stream_key(stream)).or_default();
-        entry.pending_q4_gemm.replace(PendingQ4GemmLaunch {
-            func: fn_handle as usize,
-            grid: [gx, gy, gz],
-            block: [bx, by, bz],
-            stream: stream as usize,
-            kernargs,
-            c_f16_ptr: c_f16,
-            c_elems,
-        })
-    };
+    let state = deferred_entry(canonical_stream_key(stream));
+    let mut state = state.lock().expect("deferred stream lock");
+    if let Err(e) = state.finish_replay() {
+        return e as c_int;
+    }
+    let prev = state.pending.pending_q4_gemm.replace(PendingQ4GemmLaunch {
+        func: fn_handle as usize,
+        grid: [gx, gy, gz],
+        block: [bx, by, bz],
+        stream: stream as usize,
+        kernargs,
+        c_f16_ptr: c_f16,
+        c_elems,
+    });
     if let Some(old) = prev {
         if let Err(e) = replay_pending_q4_gemm(old) {
             return e as c_int;
@@ -680,6 +763,10 @@ pub(crate) fn map_runtime_err(err: RuntimeError) -> CUresult {
 /// Replaces the active process-wide CUDA `Runtime` (clearing cached contexts/modules) for
 /// deterministic multi-GPU cluster tests (e.g. `8× Gfx942` virtual MI300X `amda-nccl` tests).
 pub fn install_cuda_runtime_override(custom_runtime: Option<Arc<Runtime>>) {
+    let states = std::mem::take(&mut *deferred_fusion_map().lock().expect("deferred fusion lock"));
+    for state in states.into_values() {
+        let _ = state.lock().expect("deferred stream lock").finish_replay();
+    }
     let mut g = global().lock().expect("global lock");
     *g = GlobalState::new();
     g.runtime = custom_runtime;
@@ -703,17 +790,29 @@ fn get_runtime() -> Result<Arc<Runtime>, CUresult> {
         .ok_or(CUresult::CUDA_ERROR_NOT_INITIALIZED)
 }
 
+fn try_poll_lock<T>(lock: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, CUresult> {
+    lock.try_lock().map_err(|err| match err {
+        std::sync::TryLockError::WouldBlock => CUresult::CUDA_ERROR_NOT_READY,
+        std::sync::TryLockError::Poisoned(_) => CUresult::CUDA_ERROR_UNKNOWN,
+    })
+}
+
 pub(crate) fn ensure_initialized_and_context(device: usize) -> Result<Arc<Context>, CUresult> {
-    {
-        let mut g = global().lock().expect("global lock");
-        if g.runtime.is_none() {
-            let rt = Arc::new(Runtime::new().map_err(map_runtime_err)?);
-            g.runtime = Some(rt);
-        }
+    let mut g = global().lock().expect("global lock");
+    ensure_context_locked(&mut g, device)
+}
+
+pub(crate) fn ensure_query_context(device: usize) -> Result<(), CUresult> {
+    let mut g = try_poll_lock(global())?;
+    ensure_context_locked(&mut g, device).map(|_| ())
+}
+
+fn ensure_context_locked(g: &mut GlobalState, device: usize) -> Result<Arc<Context>, CUresult> {
+    if g.runtime.is_none() {
+        g.runtime = Some(Arc::new(Runtime::new().map_err(map_runtime_err)?));
     }
 
     if let Some(ctx_id) = current_ctx_id() {
-        let g = global().lock().expect("global lock");
         if let Some(ctx) = g.contexts.get(&ctx_id) {
             if ctx.device_index() == device {
                 return Ok(Arc::clone(ctx));
@@ -721,7 +820,6 @@ pub(crate) fn ensure_initialized_and_context(device: usize) -> Result<Arc<Contex
         }
     }
 
-    let mut g = global().lock().expect("global lock");
     if let Some(&ctx_id) = g.primary_contexts.get(&device) {
         if let Some(ctx) = g.contexts.get(&ctx_id).cloned() {
             set_current_ctx_id(Some(ctx_id));
@@ -1502,6 +1600,7 @@ pub extern "C" fn cuCtxDestroy_v2(ctx: CUcontext) -> CUresult {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
         let id = ctx as usize;
+        flush_deferred_context(id, true)?;
         let mut g = global().lock().expect("global lock");
         if g.contexts.remove(&id).is_none() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
@@ -1740,6 +1839,13 @@ pub extern "C" fn cuDevicePrimaryCtxRelease_v2(dev: CUdevice) -> CUresult {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
         let mut g = global().lock().expect("global lock");
+        if g.primary_ctx_refcounts.get(&dev_idx) == Some(&1) {
+            if let Some(&id) = g.primary_contexts.get(&dev_idx) {
+                drop(g);
+                flush_deferred_context(id, true)?;
+                g = global().lock().expect("global lock");
+            }
+        }
         let Some(rc) = g.primary_ctx_refcounts.get_mut(&dev_idx) else {
             return Ok(());
         };
@@ -2440,6 +2546,7 @@ pub(crate) fn cuMemcpyHtoHAsync_internal(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         let maybe_ctx = try_capture_stream_op(hStream, |cap| {
             if ByteCount == 0 {
                 return Ok(());
@@ -2968,6 +3075,14 @@ pub extern "C" fn cuModuleUnload(hmod: CUmodule) -> CUresult {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
         let mod_id = hmod as usize;
+        let ctx_id = global()
+            .lock()
+            .expect("global lock")
+            .modules
+            .get(&mod_id)
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
+            .ctx_id;
+        flush_deferred_context(ctx_id, false)?;
         let stored = {
             let mut g = global().lock().expect("global lock");
             let stored = g
@@ -3095,7 +3210,7 @@ pub extern "C" fn cuLaunchKernel(
         };
 
         if q4_cublas_fusion_enabled() && extra.is_null() {
-            let skey = canonical_stream_key(hStream);
+            let skey = if is_default_stream(hStream) { ctx_id } else { hStream as usize };
             if func.name == "_Z21dequantize_block_q4_0I6__halfEvPKvPT_i" {
                 let packed =
                     unsafe { extract_packed_kernargs(&func.metadata, kernelParams, extra)? };
@@ -3105,9 +3220,11 @@ pub extern "C" fn cuLaunchKernel(
                     read_i32_le(&packed, 16),
                 ) {
                     if nb_blocks > 0 {
+                        let state = deferred_entry(skey);
+                        let mut state = state.lock().expect("deferred stream lock");
+                        state.finish_replay()?;
                         let (prev_q4, prev_deq) = {
-                            let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
-                            let entry = map.entry(skey).or_default();
+                            let entry = &mut state.pending;
                             (
                                 entry.pending_q4_gemm.take(),
                                 entry.pending_dequant.replace(PendingRawLaunch {
@@ -3141,9 +3258,11 @@ pub extern "C" fn cuLaunchKernel(
                     read_i64_le(&packed, 16),
                 ) {
                     if n_vec4 > 0 {
+                        let state = deferred_entry(skey);
+                        let mut state = state.lock().expect("deferred stream lock");
+                        state.finish_replay()?;
                         let (prev_q4, prev_conv) = {
-                            let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
-                            let entry = map.entry(skey).or_default();
+                            let entry = &mut state.pending;
                             (
                                 entry.pending_q4_gemm.take(),
                                 entry.pending_f32_to_f16.replace(PendingRawLaunch {
@@ -3178,26 +3297,18 @@ pub extern "C" fn cuLaunchKernel(
                 ) {
                     if n_vec4 > 0 {
                         let n_elems = (n_vec4 as u64) * 4;
-                        let matched = {
-                            let mut map = deferred_fusion_map().lock().expect("deferred fusion lock");
-                            if let Some(entry) = map.get_mut(&skey) {
-                                if entry
-                                    .pending_q4_gemm
-                                    .as_ref()
-                                    .is_some_and(|p| p.c_f16_ptr == src_f16 && p.c_elems == n_elems)
-                                {
-                                    entry.pending_q4_gemm.take()
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
+                        if let Some(state) = deferred_stream(skey) {
+                            let mut state = state.lock().expect("deferred stream lock");
+                            state.finish_replay()?;
+                            let slot = &mut state.pending.pending_q4_gemm;
+                            if slot.as_ref().is_some_and(|p| {
+                                p.c_f16_ptr == src_f16 && p.c_elems == n_elems
+                            }) {
+                                let mut gemm = slot.take().expect("matched deferred GEMM");
+                                gemm.kernargs[16..24].copy_from_slice(&dst_f32.to_le_bytes());
+                                gemm.kernargs[56..60].copy_from_slice(&1u32.to_le_bytes());
+                                return replay_pending_q4_gemm(gemm);
                             }
-                        };
-                        if let Some(mut gemm) = matched {
-                            gemm.kernargs[16..24].copy_from_slice(&dst_f32.to_le_bytes());
-                            gemm.kernargs[56..60].copy_from_slice(&1u32.to_le_bytes());
-                            return replay_pending_q4_gemm(gemm);
                         }
                     }
                 }
@@ -3334,6 +3445,8 @@ pub extern "C" fn cuStreamBeginCapture_v2(
         if mode_raw > crate::types::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED as c_uint {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
+        // Work issued before capture belongs to the live stream.
+        flush_deferred_stream(hStream)?;
         let capture = ActiveStreamCapture {
             graph: ExecutionGraph::new(),
             last_node: None,
@@ -3370,7 +3483,12 @@ pub extern "C" fn cuStreamEndCapture(hStream: CUstream, phGraph: *mut CUgraph) -
         if phGraph.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
         }
-        flush_deferred_stream(hStream)?;
+        // A query may invalidate capture while a Q4 launch is still deferred.
+        // Finish invalidation and release the capture even if replay observes it.
+        match flush_deferred_stream(hStream) {
+            Ok(()) | Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_INVALIDATED) => {}
+            Err(e) => return Err(e),
+        }
         let (ctx_id, ctx, mut cap) = if is_default_stream(hStream) {
             let (ctx_id, ctx) = current_context()?;
             let mut g = global().lock().expect("global lock");
@@ -3490,8 +3608,9 @@ pub extern "C" fn cuStreamDestroy_v2(hStream: CUstream) -> CUresult {
         if hStream.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
         }
-        let _ = flush_deferred_stream(hStream);
         let id = hStream as usize;
+        flush_deferred_stream(hStream)?;
+        deferred_fusion_map().lock().expect("deferred fusion lock").remove(&id);
         let (mut stored, ctx) = {
             let mut g = global().lock().expect("global lock");
             let stored = g
@@ -4239,25 +4358,44 @@ pub extern "C" fn cuGraphExecUpdate_v2(
 #[no_mangle]
 pub extern "C" fn cuStreamQuery(hStream: CUstream) -> CUresult {
     ffi_try(|| {
-        if is_default_stream(hStream) {
-            let (ctx_id, _) = current_context()?;
-            let mut g = global().lock().expect("global lock");
-            if let Some(cap) = g.default_stream_captures.get_mut(&ctx_id) {
-                cap.invalidated = true;
-                return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+        let (ctx, stream) = {
+            let mut g = try_poll_lock(global())?;
+            let (id, stream) = if is_default_stream(hStream) {
+                let id = current_ctx_id().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+                if let Some(cap) = g.default_stream_captures.get_mut(&id) {
+                    cap.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                }
+                (id, None)
+            } else {
+                let st = g
+                    .streams
+                    .get_mut(&(hStream as usize))
+                    .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+                if let Some(cap) = st.capture.as_mut() {
+                    cap.invalidated = true;
+                    return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+                }
+                (st.ctx_id, Some(st.stream))
+            };
+            let ctx = g.contexts.get(&id).cloned().ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
+            let stream = stream.unwrap_or_else(|| ctx.default_stream());
+            (ctx, stream)
+        };
+        let state = try_poll_lock(deferred_fusion_map())?
+            .get(&canonical_stream_key(hStream))
+            .cloned();
+        if let Some(state) = state {
+            let mut state = try_poll_lock(&state)?;
+            if !state.poll()? {
+                return Err(CUresult::CUDA_ERROR_NOT_READY);
             }
-            return Ok(());
         }
-        let mut g = global().lock().expect("global lock");
-        let st = g
-            .streams
-            .get_mut(&(hStream as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
-        if let Some(cap) = st.capture.as_mut() {
-            cap.invalidated = true;
-            return Err(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+        if ctx.backend().query_queue(stream.queue_id).map_err(|e| map_runtime_err(e.into()))? {
+            Ok(())
+        } else {
+            Err(CUresult::CUDA_ERROR_NOT_READY)
         }
-        Ok(())
     })
 }
 
@@ -4729,6 +4867,7 @@ pub extern "C" fn cuMemcpyPeerAsync(
     hStream: CUstream,
 ) -> CUresult {
     ffi_try(|| {
+        flush_deferred_stream(hStream)?;
         if dstContext.is_null() || srcContext.is_null() {
             return Err(CUresult::CUDA_ERROR_INVALID_CONTEXT);
         }

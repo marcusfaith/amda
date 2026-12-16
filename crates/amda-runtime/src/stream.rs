@@ -119,6 +119,7 @@ impl Stream {
         }
         match backend.signal_wait(sig, 0) {
             Ok(()) => {
+                backend.queue_fence_completed(self.queue_id, sig);
                 release_pooled_signal(backend, pool, sig);
                 Ok(())
             }

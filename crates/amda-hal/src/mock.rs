@@ -335,6 +335,9 @@ struct LoadedKernel {
 }
 
 struct MockQueue {
+    // pop_packet advances the read index before the interpreter executes the packet.
+    // Serialize producers through completion so a query can distinguish those states.
+    execution: Mutex<()>,
     device: usize,
     ring: AqlRingBuffer,
 }
@@ -2119,6 +2122,7 @@ impl DeviceBackend for MockBackend {
         self.check_device(device)?;
         let id = self.alloc_id();
         let queue = Arc::new(MockQueue {
+            execution: Mutex::new(()),
             device,
             ring: AqlRingBuffer::new(ring_size),
         });
@@ -2137,6 +2141,17 @@ impl DeviceBackend for MockBackend {
             return Err(HalError::InvalidHandle("AQL queue"));
         }
         Ok(())
+    }
+
+    fn query_queue(&self, queue: QueueId) -> Result<bool, HalError> {
+        let queues = self.queues.read().expect("queues read lock");
+        let q = queues.get(&queue.0).ok_or(HalError::InvalidHandle("AQL queue"))?;
+        let _guard = match q.execution.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(_) => return Err(HalError::ExecutionError("mock queue poisoned".into())),
+        };
+        Ok(q.ring.read_index() == q.ring.write_index())
     }
 
     fn create_signal(&self, initial_value: i64) -> Result<SignalId, HalError> {
@@ -2273,15 +2288,7 @@ impl DeviceBackend for MockBackend {
     }
 
     fn submit_aql_packet(&self, queue: QueueId, packet: &[u8; 64]) -> Result<(), HalError> {
-        let q = {
-            let guard = self.queues.read().expect("queues read lock");
-            guard
-                .get(&queue.0)
-                .cloned()
-                .ok_or(HalError::InvalidHandle("AQL queue"))?
-        };
-        q.ring.push_packet(packet)?;
-        self.ring_doorbell(&q)
+        self.submit_aql_packets(queue, core::slice::from_ref(packet))
     }
 
     fn submit_aql_packets(&self, queue: QueueId, packets: &[[u8; 64]]) -> Result<(), HalError> {
@@ -2295,6 +2302,7 @@ impl DeviceBackend for MockBackend {
                 .cloned()
                 .ok_or(HalError::InvalidHandle("AQL queue"))?
         };
+        let _guard = q.execution.lock().expect("queue execution lock");
         let cap = q.ring.capacity().max(1);
         for chunk in packets.chunks(cap) {
             for pkt in chunk {
@@ -2374,5 +2382,27 @@ impl DeviceBackend for MockBackend {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod queue_query_tests {
+    use super::*;
+
+    #[test]
+    fn query_distinguishes_running_work_from_an_empty_ring() {
+        let backend = MockBackend::with_isa(IsaTarget::Gfx1151);
+        let queue = backend.create_queue(0, 16).unwrap();
+        let other = backend.create_queue(0, 16).unwrap();
+        let q = backend.queues.read().unwrap()[&queue.0].clone();
+        let executing = q.execution.lock().unwrap();
+        assert_eq!(q.ring.read_index(), q.ring.write_index());
+        assert!(!backend.query_queue(queue).unwrap());
+        assert!(backend.query_queue(other).unwrap());
+        drop(executing);
+        assert!(backend.query_queue(queue).unwrap());
+        backend.destroy_queue(queue).unwrap();
+        assert!(matches!(backend.query_queue(queue), Err(HalError::InvalidHandle(_))));
+        backend.destroy_queue(other).unwrap();
     }
 }
