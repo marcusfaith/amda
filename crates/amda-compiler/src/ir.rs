@@ -1306,6 +1306,35 @@ fn lower_instruction(
     };
 
     let inst_ty = infer_inst_type(&inst.modifiers).unwrap_or(IrType::U32);
+    let is_f16x2 = inst.modifiers.iter().any(|m| m == "f16x2");
+    // Packed f16x2 operations use a U32 carrier, but are floating-point operations.
+    // Other integer .sat forms must not silently lower as wrapping arithmetic.
+    if inst.modifiers.iter().any(|m| m == "sat")
+        && matches!(
+            inst_ty,
+            IrType::U8
+                | IrType::I8
+                | IrType::U16
+                | IrType::I16
+                | IrType::U32
+                | IrType::I32
+                | IrType::U64
+                | IrType::I64
+        )
+        && inst.opcode != "cvt"
+        && !(is_f16x2
+            && matches!(
+                inst.opcode.as_str(),
+                "add" | "sub" | "mul" | "fma" | "mad" | "neg" | "abs" | "min" | "max"
+            ))
+        && !(inst.opcode == "add" && inst_ty == IrType::I32 && !is_f16x2)
+    {
+        return Err(CompileError::LoweringError(format!(
+            "unsupported integer .sat form '{}.{}'",
+            inst.opcode,
+            inst.modifiers.join(".")
+        )));
+    }
     let vec_len: usize = if inst.modifiers.iter().any(|m| m == "v4") {
         4
     } else if inst.modifiers.iter().any(|m| m == "v2") {
@@ -1545,7 +1574,6 @@ fn lower_instruction(
 
     // Handle multi-instruction lowering cases (`mov` pack/unpack, `f16x2`, `mul.hi`, carry-chain,
     // `lop3`, `clz`/`popc`/`brev`, `sad`, `not`/`cnot`, `cvt` round/sat/f16x2, `setp` combiner)
-    let is_f16x2 = inst.modifiers.iter().any(|m| m == "f16x2");
     if is_f16x2
         && matches!(
             inst.opcode.as_str(),
@@ -1870,6 +1898,14 @@ fn lower_instruction(
                 "max" => BinOp::Max,
                 _ => unreachable!(),
             };
+
+            if inst.opcode == "add"
+                && inst_ty == IrType::I32
+                && inst.modifiers.iter().any(|m| m == "sat")
+            {
+                emit_add_sat_s32(dst, lhs, rhs, pred, ctx, out);
+                return Ok(());
+            }
 
             let bin_op = IrOp::Bin {
                 op,
@@ -3368,6 +3404,106 @@ fn emit_clamp_f32_unit(dst: u32, pred: Option<IrPredGuard>, out: &mut Vec<IrInst
     emit_clamp_f32_range(dst, 0.0, 1.0, pred, out);
 }
 
+/// Signed overflow occurs when both operands differ in sign from their wrapping sum.
+/// Keep the sum in a temporary so the final write can alias either source operand.
+fn emit_add_sat_s32(
+    dst: u32,
+    lhs: IrOperand,
+    rhs: IrOperand,
+    pred: Option<IrPredGuard>,
+    ctx: &mut LowerCtx<'_>,
+    out: &mut Vec<IrInst>,
+) {
+    let sum = alloc_anon_reg(ctx, IrType::I32);
+    let lhs_xor = alloc_anon_reg(ctx, IrType::I32);
+    let rhs_xor = alloc_anon_reg(ctx, IrType::I32);
+    let overflow_bits = alloc_anon_reg(ctx, IrType::I32);
+    let overflow = alloc_anon_reg(ctx, IrType::Pred);
+    let negative = alloc_anon_reg(ctx, IrType::Pred);
+    let cap = alloc_anon_reg(ctx, IrType::I32);
+
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Add,
+            dst: sum,
+            ty: IrType::I32,
+            lhs: lhs.clone(),
+            rhs: rhs.clone(),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Xor,
+            dst: lhs_xor,
+            ty: IrType::I32,
+            lhs: lhs.clone(),
+            rhs: IrOperand::Reg(sum),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::Xor,
+            dst: rhs_xor,
+            ty: IrType::I32,
+            lhs: rhs,
+            rhs: IrOperand::Reg(sum),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Bin {
+            op: BinOp::And,
+            dst: overflow_bits,
+            ty: IrType::I32,
+            lhs: IrOperand::Reg(lhs_xor),
+            rhs: IrOperand::Reg(rhs_xor),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Setp {
+            cmp: CmpOp::Lt,
+            dst: overflow,
+            ty: IrType::I32,
+            lhs: IrOperand::Reg(overflow_bits),
+            rhs: IrOperand::ImmI64(0),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Setp {
+            cmp: CmpOp::Lt,
+            dst: negative,
+            ty: IrType::I32,
+            lhs,
+            rhs: IrOperand::ImmI64(0),
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Selp {
+            dst: cap,
+            ty: IrType::I32,
+            a: IrOperand::ImmI64(i64::from(i32::MIN)),
+            b: IrOperand::ImmI64(i64::from(i32::MAX)),
+            pred: negative,
+        },
+    });
+    out.push(IrInst {
+        pred,
+        op: IrOp::Selp {
+            dst,
+            ty: IrType::I32,
+            a: IrOperand::Reg(cap),
+            b: IrOperand::Reg(sum),
+            pred: overflow,
+        },
+    });
+}
+
 fn lower_tuple_unpack_mov(
     inst_ty: IrType,
     dsts: &[PtxOperand],
@@ -3686,6 +3822,19 @@ fn lower_cvt_round_or_sat(
 ) -> Result<(), CompileError> {
     let dst_name = expect_reg_operand(&inst.operands, 0, "cvt dst")?;
     let (dst_ty, src_ty) = infer_cvt_types(&inst.modifiers);
+    if sat
+        && !dst_ty.is_float_ty()
+        && (src_ty.is_float_ty()
+            || !matches!(
+                dst_ty,
+                IrType::I8 | IrType::U8 | IrType::I16 | IrType::U16 | IrType::I32 | IrType::U32
+            ))
+    {
+        return Err(CompileError::LoweringError(format!(
+            "unsupported integer .sat conversion 'cvt.{}'",
+            inst.modifiers.join(".")
+        )));
+    }
     let dst = resolve_reg(ctx.reg_map, ctx.reg_types, dst_name, dst_ty);
     let src_op = inst
         .operands

@@ -10,8 +10,24 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-/// Cache namespace epoch bumped whenever HSACO ABI or IR serialization layout changes.
-pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.8.0-m8b";
+/// Cache namespace epoch bumped whenever emitted HSACO semantics or IR layout changes.
+pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.8.0-m8c";
+
+// The .sat lowering correction changes only PTX containing this modifier.
+// Keep old keys for unaffected sources, including the checked-in AOT bundles.
+const PREVIOUS_COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.8.0-m8b";
+
+pub(crate) fn source_may_use_sat(source: &[u8]) -> bool {
+    source.windows(4).any(|part| part == b".sat")
+}
+
+fn source_epoch(source: &[u8]) -> &'static str {
+    if source_may_use_sat(source) {
+        COMPILER_CACHE_EPOCH
+    } else {
+        PREVIOUS_COMPILER_CACHE_EPOCH
+    }
+}
 
 pub(crate) fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
@@ -147,8 +163,9 @@ impl ArtifactCache {
 
     /// Computes the deterministic cache key for `(compiler_version, target_isa, tier, llvm_avail, source_bytes)`.
     pub fn compute_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(COMPILER_CACHE_EPOCH.len() + 26 + source.len());
-        buf.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
+        let epoch = source_epoch(source);
+        let mut buf = Vec::with_capacity(epoch.len() + 26 + source.len());
+        buf.extend_from_slice(epoch.as_bytes());
         buf.push(0);
         buf.extend_from_slice(target.as_str().as_bytes());
         buf.push(0);
@@ -164,7 +181,18 @@ impl ArtifactCache {
 
     /// Computes the LLVM-independent AOT bundle lookup key (`llvm = 1` for Tier 1).
     pub fn compute_aot_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        crate::aot::compute_aot_key(COMPILER_CACHE_EPOCH, target, tier, source)
+        let embedded_core_tag = tier == CompileTier::Tier1Optimizing
+            && (source == crate::tile::TILE_GEMM_AOT_TAG
+                || source == crate::attention::FLASH_ATTN_AOT_TAG
+                || source == crate::q4_gemv::Q4_GEMV_AOT_TAG
+                || source == crate::mmq::MMQ_AOT_TAG
+                || source == crate::nccl_xgmi::NCCL_XGMI_AOT_TAG);
+        let epoch = if embedded_core_tag {
+            PREVIOUS_COMPILER_CACHE_EPOCH
+        } else {
+            source_epoch(source)
+        };
+        crate::aot::compute_aot_key(epoch, target, tier, source)
     }
 
     pub(crate) fn record_hit(&self) {

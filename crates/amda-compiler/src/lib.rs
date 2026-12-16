@@ -192,6 +192,23 @@ impl Default for Compiler {
     }
 }
 
+fn single_kernel_key_payload(
+    module_digest: &[u8; 32],
+    kernel_name: &str,
+    uses_sat: bool,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(56 + kernel_name.len());
+    payload.extend_from_slice(b"single-kernel\0");
+    payload.extend_from_slice(module_digest);
+    payload.push(0);
+    payload.extend_from_slice(kernel_name.as_bytes());
+    if uses_sat {
+        // The digest alone does not reveal whether the PTX uses .sat.
+        payload.extend_from_slice(b"\0.sat");
+    }
+    payload
+}
+
 impl Compiler {
     /// Creates a compiler backed by the environment-configured artifact cache.
     pub fn new() -> Self {
@@ -398,6 +415,21 @@ impl Compiler {
                 ))
             })?;
 
+        // A raw module may mention .sat in a sibling kernel or a comment. Once
+        // parsed, only the selected kernel and its available helpers determine
+        // whether this single-kernel artifact needs the corrected cache epoch.
+        let uses_sat = ptx_kernel
+            .statements
+            .iter()
+            .chain(ptx_mod.funcs.iter().flat_map(|func| func.statements.iter()))
+            .any(|stmt| {
+                matches!(
+                    stmt,
+                    ptx::PtxStatement::Instruction(inst)
+                        if inst.modifiers.iter().any(|modifier| modifier == "sat")
+                )
+            });
+
         let single_ptx = PtxModule {
             version: ptx_mod.version.clone(),
             target: ptx_mod.target.clone(),
@@ -408,11 +440,7 @@ impl Compiler {
             kernels: vec![ptx_kernel.clone()],
         };
 
-        let mut key_payload = Vec::with_capacity(48 + kernel_name.len());
-        key_payload.extend_from_slice(b"single-kernel\0");
-        key_payload.extend_from_slice(module_digest);
-        key_payload.push(0);
-        key_payload.extend_from_slice(kernel_name.as_bytes());
+        let key_payload = single_kernel_key_payload(module_digest, kernel_name, uses_sat);
 
         let ir = lower_ptx_to_ir(&single_ptx, target)?;
         let aot_candidates: &[CompileTier] = match policy {
@@ -460,11 +488,11 @@ impl Compiler {
         target: IsaTarget,
         policy: TierPolicy,
     ) -> Result<CompiledArtifact, CompileError> {
-        let mut key_payload = Vec::with_capacity(48 + kernel_name.len());
-        key_payload.extend_from_slice(b"single-kernel\0");
-        key_payload.extend_from_slice(module_digest);
-        key_payload.push(0);
-        key_payload.extend_from_slice(kernel_name.as_bytes());
+        // The digest-only key hides instruction modifiers. A raw .sat mention
+        // must bypass old AOT/disk entries before parsing; the parsed path below
+        // can recover old entries when only a sibling or comment mentioned it.
+        let uses_sat = cache::source_may_use_sat(ptx_src.as_bytes());
+        let key_payload = single_kernel_key_payload(module_digest, kernel_name, uses_sat);
 
         let tier_candidates: &[CompileTier] = match policy {
             TierPolicy::ForceTier0 => &[CompileTier::Tier0Fast],
