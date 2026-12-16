@@ -5,11 +5,12 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 /// HSA AQL packet type codes (stored in bits `7:0` of the 16-bit header).
+/// See HSA Runtime 1.2, §2.6.5.1 (`hsa_packet_type_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum AqlPacketType {
-    Invalid = 0,
-    VendorSpecific = 1,
+    VendorSpecific = 0,
+    Invalid = 1,
     KernelDispatch = 2,
     BarrierAnd = 3,
     AgentDispatch = 4,
@@ -184,7 +185,7 @@ struct AqlSlot {
 impl AqlSlot {
     fn new() -> Self {
         Self {
-            header: AtomicU16::new(0),
+            header: AtomicU16::new(AqlPacketType::Invalid as u16),
             head_words: [AtomicU16::new(0), AtomicU16::new(0), AtomicU16::new(0)],
             tail_qwords: [
                 AtomicU64::new(0),
@@ -299,5 +300,40 @@ impl AqlRingBuffer {
         let pkt = self.slots[slot_idx].read_consume()?;
         self.read_index.store(read + 1, Ordering::Release);
         Some(pkt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_slots_use_the_hsa_invalid_header() {
+        assert_eq!(AqlPacketType::VendorSpecific as u8, 0);
+        assert_eq!(AqlPacketType::Invalid as u8, 1);
+        let slot = AqlSlot::new();
+        assert_eq!(slot.header.load(Ordering::Acquire), 1);
+        assert_eq!(slot.read_consume(), None);
+    }
+
+    #[test]
+    fn ring_consumes_a_vendor_packet_and_invalidates_the_slot() {
+        let ring = AqlRingBuffer::new(16);
+        let mut packet = [0u8; 64]; // Raw type 0 is vendor-specific.
+        packet[2] = 0xab;
+        ring.push_packet(&packet).unwrap();
+        assert_eq!(ring.pop_packet(), Some(packet));
+        assert_eq!(ring.read_index(), 1);
+        assert_eq!(ring.slots[0].header.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn invalid_packet_with_fence_bits_does_not_advance_the_ring() {
+        let ring = AqlRingBuffer::new(16);
+        let mut packet = [0u8; 64];
+        packet[..2].copy_from_slice(&[0x01, 0x15]); // INVALID with barrier and system fences.
+        ring.push_packet(&packet).unwrap();
+        assert_eq!(ring.pop_packet(), None);
+        assert_eq!(ring.read_index(), 0);
     }
 }
