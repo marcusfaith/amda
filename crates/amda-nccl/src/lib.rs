@@ -533,6 +533,7 @@ const XGMI_BLOCK_THREADS: u32 = 256;
 const XGMI_DEFAULT_TWOSHOT_WGS: u32 = 240;
 const XGMI_CTRL_BYTES: usize = 64 * 1024;
 const XGMI_DEFAULT_ONESHOT_MAX_BYTES: usize = 2 * 1024 * 1024;
+const AVG_STAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct XgmiRankFuncs {
@@ -817,6 +818,8 @@ fn launch_reduce2(
     Ok(())
 }
 
+// For multiple ranks, src is a rank-major staging buffer. A single rank uses
+// its send buffer directly so the same kernel remains capturable.
 #[allow(clippy::too_many_arguments)]
 fn launch_avg_scale(
     api: &NcclCudaDispatchTable,
@@ -840,14 +843,16 @@ fn launch_avg_scale(
     let mut d_src = src;
     let mut cnt = count as u64;
     let mut nr = nranks as u32;
-    let mut params: [*mut c_void; 4] = [
+    let block = 256u32;
+    let grid = count.div_ceil(block as usize).clamp(1, 1024) as u32;
+    let mut grid_blocks = grid;
+    let mut params: [*mut c_void; 5] = [
         (&mut d_dst as *mut u64).cast(),
         (&mut d_src as *mut u64).cast(),
         (&mut cnt as *mut u64).cast(),
         (&mut nr as *mut u32).cast(),
+        (&mut grid_blocks as *mut u32).cast(),
     ];
-    let block = 256u32;
-    let grid = count.div_ceil(block as usize).clamp(1, 1024) as u32;
     if (api.cu_launch_kernel)(
         func,
         grid,
@@ -863,6 +868,106 @@ fn launch_avg_scale(
     ) != CUDA_SUCCESS
     {
         return Err(NcclResultT::ncclUnhandledCudaError);
+    }
+    Ok(())
+}
+
+// Stage every rank's input before writing a chunk of the destination. The
+// rank-major buffer avoids destination-type overflow and retains the source
+// values when send and receive alias. Bound staging memory for large tensors.
+fn launch_staged_average(
+    api: &NcclCudaDispatchTable,
+    members: &[Arc<CliqueMember>],
+    subs: &[RankSubmission],
+    dst_rank: usize,
+    elem_bytes_total: usize,
+    chunk_offset: usize,
+) -> Result<(), NcclResultT> {
+    let dst_member = members
+        .get(dst_rank)
+        .ok_or(NcclResultT::ncclInvalidArgument)?;
+    let dst_sub = subs.get(dst_rank).ok_or(NcclResultT::ncclInvalidArgument)?;
+    let count = dst_sub.count;
+    if count == 0 {
+        return Ok(());
+    }
+    let elem_bytes = dst_sub.dtype.elem_bytes();
+    if count.checked_mul(elem_bytes) != Some(elem_bytes_total) {
+        return Err(NcclResultT::ncclInvalidArgument);
+    }
+    let bytes_per_element = members
+        .len()
+        .checked_mul(elem_bytes)
+        .ok_or(NcclResultT::ncclInvalidArgument)?;
+    let chunk_elems = count.min((AVG_STAGE_MAX_BYTES / bytes_per_element).max(1));
+    let stream = dst_sub.stream as CudaStreamT;
+    let mut start = 0usize;
+    while start < count {
+        let this_count = (count - start).min(chunk_elems);
+        let this_bytes = this_count
+            .checked_mul(elem_bytes)
+            .ok_or(NcclResultT::ncclInvalidArgument)?;
+        let staging_bytes = this_count
+            .checked_mul(bytes_per_element)
+            .ok_or(NcclResultT::ncclInvalidArgument)?;
+        let staged = ensure_member_scratch(api, dst_member, staging_bytes)?;
+        let offset = chunk_offset
+            .checked_add(
+                start
+                    .checked_mul(elem_bytes)
+                    .ok_or(NcclResultT::ncclInvalidArgument)?,
+            )
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(NcclResultT::ncclInvalidArgument)?;
+
+        for (rank, member) in members.iter().enumerate() {
+            let src = subs.get(rank).ok_or(NcclResultT::ncclInvalidArgument)?;
+            let staged_offset = rank
+                .checked_mul(this_bytes)
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            let staged_ptr = staged
+                .checked_add(staged_offset)
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            let src_ptr = src
+                .send_ptr
+                .checked_add(offset)
+                .ok_or(NcclResultT::ncclInvalidArgument)?;
+            copy_gpu_any(
+                api,
+                dst_member.cuda_dev,
+                staged_ptr,
+                member.cuda_dev,
+                src_ptr,
+                this_bytes,
+            )?;
+        }
+
+        let dst_offset = start
+            .checked_mul(elem_bytes)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or(NcclResultT::ncclInvalidArgument)?;
+        let dst_ptr = dst_sub
+            .recv_ptr
+            .checked_add(dst_offset)
+            .ok_or(NcclResultT::ncclInvalidArgument)?;
+        launch_avg_scale(
+            api,
+            dst_member,
+            dst_ptr,
+            staged,
+            this_count,
+            dst_sub.dtype,
+            members.len(),
+            stream,
+        )?;
+        start += this_count;
+        if start < count
+            && ((api.cuda_set_device)(dst_member.cuda_dev) != CUDA_SUCCESS
+                || (api.cuda_stream_synchronize)(stream) != CUDA_SUCCESS)
+        {
+            return Err(NcclResultT::ncclUnhandledCudaError);
+        }
     }
     Ok(())
 }
@@ -1154,6 +1259,21 @@ fn try_execute_xgmi_collective(
     subs: &[RankSubmission],
     elem_bytes_total: usize,
 ) -> Result<bool, NcclResultT> {
+    // The xGMI Avg kernels sum in the destination type before scaling. Use the
+    // staged fallback to avoid overflow in that intermediate sum.
+    if matches!(
+        subs[0].kind,
+        CollectiveKind::AllReduce {
+            op: NcclRedOpT::ncclAvg
+        } | CollectiveKind::Reduce {
+            op: NcclRedOpT::ncclAvg,
+            ..
+        } | CollectiveKind::ReduceScatter {
+            op: NcclRedOpT::ncclAvg
+        }
+    ) {
+        return Ok(false);
+    }
     if elem_bytes_total == 0 || (elem_bytes_total & 15) != 0 {
         return Ok(false);
     }
@@ -1610,52 +1730,56 @@ fn execute_collective_batch(
             let root_mem = &members[root];
             let root_dst = subs[root].recv_ptr;
             let root_stream = subs[root].stream as CudaStreamT;
-            copy_gpu_any(
-                api,
-                root_mem.cuda_dev,
-                root_dst,
-                root_mem.cuda_dev,
-                subs[root].send_ptr,
-                elem_bytes_total,
-            )?;
-            if nranks > 1 {
-                let scratch = ensure_member_scratch(api, root_mem, elem_bytes_total)?;
-                for r in 0..nranks {
-                    if r == root {
-                        continue;
+            if op == NcclRedOpT::ncclAvg && nranks > 1 {
+                launch_staged_average(api, &members, subs, root, elem_bytes_total, 0)?;
+            } else {
+                copy_gpu_any(
+                    api,
+                    root_mem.cuda_dev,
+                    root_dst,
+                    root_mem.cuda_dev,
+                    subs[root].send_ptr,
+                    elem_bytes_total,
+                )?;
+                if nranks > 1 {
+                    let scratch = ensure_member_scratch(api, root_mem, elem_bytes_total)?;
+                    for r in 0..nranks {
+                        if r == root {
+                            continue;
+                        }
+                        copy_gpu_any(
+                            api,
+                            root_mem.cuda_dev,
+                            scratch,
+                            members[r].cuda_dev,
+                            subs[r].send_ptr,
+                            elem_bytes_total,
+                        )?;
+                        launch_reduce2(
+                            api,
+                            root_mem,
+                            root_dst,
+                            root_dst,
+                            scratch,
+                            count,
+                            dtype,
+                            op,
+                            root_stream,
+                        )?;
                     }
-                    copy_gpu_any(
-                        api,
-                        root_mem.cuda_dev,
-                        scratch,
-                        members[r].cuda_dev,
-                        subs[r].send_ptr,
-                        elem_bytes_total,
-                    )?;
-                    launch_reduce2(
+                }
+                if op == NcclRedOpT::ncclAvg {
+                    launch_avg_scale(
                         api,
                         root_mem,
                         root_dst,
                         root_dst,
-                        scratch,
                         count,
                         dtype,
-                        op,
+                        nranks,
                         root_stream,
                     )?;
                 }
-            }
-            if op == NcclRedOpT::ncclAvg {
-                launch_avg_scale(
-                    api,
-                    root_mem,
-                    root_dst,
-                    root_dst,
-                    count,
-                    dtype,
-                    nranks,
-                    root_stream,
-                )?;
             }
             if (api.cuda_set_device)(root_mem.cuda_dev) != CUDA_SUCCESS
                 || (api.cuda_stream_synchronize)(root_stream) != CUDA_SUCCESS
@@ -1667,49 +1791,53 @@ fn execute_collective_batch(
             let root_mem = &members[0];
             let root_dst = subs[0].recv_ptr;
             let root_stream = subs[0].stream as CudaStreamT;
-            copy_gpu_any(
-                api,
-                root_mem.cuda_dev,
-                root_dst,
-                root_mem.cuda_dev,
-                subs[0].send_ptr,
-                elem_bytes_total,
-            )?;
-            if nranks > 1 {
-                let scratch = ensure_member_scratch(api, root_mem, elem_bytes_total)?;
-                for r in 1..nranks {
-                    copy_gpu_any(
-                        api,
-                        root_mem.cuda_dev,
-                        scratch,
-                        members[r].cuda_dev,
-                        subs[r].send_ptr,
-                        elem_bytes_total,
-                    )?;
-                    launch_reduce2(
+            if op == NcclRedOpT::ncclAvg && nranks > 1 {
+                launch_staged_average(api, &members, subs, 0, elem_bytes_total, 0)?;
+            } else {
+                copy_gpu_any(
+                    api,
+                    root_mem.cuda_dev,
+                    root_dst,
+                    root_mem.cuda_dev,
+                    subs[0].send_ptr,
+                    elem_bytes_total,
+                )?;
+                if nranks > 1 {
+                    let scratch = ensure_member_scratch(api, root_mem, elem_bytes_total)?;
+                    for r in 1..nranks {
+                        copy_gpu_any(
+                            api,
+                            root_mem.cuda_dev,
+                            scratch,
+                            members[r].cuda_dev,
+                            subs[r].send_ptr,
+                            elem_bytes_total,
+                        )?;
+                        launch_reduce2(
+                            api,
+                            root_mem,
+                            root_dst,
+                            root_dst,
+                            scratch,
+                            count,
+                            dtype,
+                            op,
+                            root_stream,
+                        )?;
+                    }
+                }
+                if op == NcclRedOpT::ncclAvg {
+                    launch_avg_scale(
                         api,
                         root_mem,
                         root_dst,
                         root_dst,
-                        scratch,
                         count,
                         dtype,
-                        op,
+                        nranks,
                         root_stream,
                     )?;
                 }
-            }
-            if op == NcclRedOpT::ncclAvg {
-                launch_avg_scale(
-                    api,
-                    root_mem,
-                    root_dst,
-                    root_dst,
-                    count,
-                    dtype,
-                    nranks,
-                    root_stream,
-                )?;
             }
             if (api.cuda_set_device)(root_mem.cuda_dev) != CUDA_SUCCESS
                 || (api.cuda_stream_synchronize)(root_stream) != CUDA_SUCCESS
@@ -1733,54 +1861,56 @@ fn execute_collective_batch(
                 let dst_mem = &members[dst_r];
                 let dst_ptr = subs[dst_r].recv_ptr;
                 let dst_stream = subs[dst_r].stream as CudaStreamT;
-                let chunk_off = (dst_r * elem_bytes_total) as u64;
+                let chunk_off = dst_r
+                    .checked_mul(elem_bytes_total)
+                    .ok_or(NcclResultT::ncclInvalidArgument)?;
 
-                copy_gpu_any(
-                    api,
-                    dst_mem.cuda_dev,
-                    dst_ptr,
-                    dst_mem.cuda_dev,
-                    subs[dst_r].send_ptr + chunk_off,
-                    elem_bytes_total,
-                )?;
-                if nranks > 1 {
-                    let scratch = ensure_member_scratch(api, dst_mem, elem_bytes_total)?;
-                    for src_r in 0..nranks {
-                        if src_r == dst_r {
-                            continue;
+                if op == NcclRedOpT::ncclAvg && nranks > 1 {
+                    launch_staged_average(api, &members, subs, dst_r, elem_bytes_total, chunk_off)?;
+                } else {
+                    let chunk_off =
+                        u64::try_from(chunk_off).map_err(|_| NcclResultT::ncclInvalidArgument)?;
+                    let own_src = subs[dst_r]
+                        .send_ptr
+                        .checked_add(chunk_off)
+                        .ok_or(NcclResultT::ncclInvalidArgument)?;
+                    copy_gpu_any(
+                        api,
+                        dst_mem.cuda_dev,
+                        dst_ptr,
+                        dst_mem.cuda_dev,
+                        own_src,
+                        elem_bytes_total,
+                    )?;
+                    if nranks > 1 {
+                        let scratch = ensure_member_scratch(api, dst_mem, elem_bytes_total)?;
+                        for src_r in 0..nranks {
+                            if src_r == dst_r {
+                                continue;
+                            }
+                            let src_ptr = subs[src_r]
+                                .send_ptr
+                                .checked_add(chunk_off)
+                                .ok_or(NcclResultT::ncclInvalidArgument)?;
+                            copy_gpu_any(
+                                api,
+                                dst_mem.cuda_dev,
+                                scratch,
+                                members[src_r].cuda_dev,
+                                src_ptr,
+                                elem_bytes_total,
+                            )?;
+                            launch_reduce2(
+                                api, dst_mem, dst_ptr, dst_ptr, scratch, count, dtype, op,
+                                dst_stream,
+                            )?;
                         }
-                        copy_gpu_any(
-                            api,
-                            dst_mem.cuda_dev,
-                            scratch,
-                            members[src_r].cuda_dev,
-                            subs[src_r].send_ptr + chunk_off,
-                            elem_bytes_total,
-                        )?;
-                        launch_reduce2(
-                            api,
-                            dst_mem,
-                            dst_ptr,
-                            dst_ptr,
-                            scratch,
-                            count,
-                            dtype,
-                            op,
-                            dst_stream,
+                    }
+                    if op == NcclRedOpT::ncclAvg {
+                        launch_avg_scale(
+                            api, dst_mem, dst_ptr, dst_ptr, count, dtype, nranks, dst_stream,
                         )?;
                     }
-                }
-                if op == NcclRedOpT::ncclAvg {
-                    launch_avg_scale(
-                        api,
-                        dst_mem,
-                        dst_ptr,
-                        dst_ptr,
-                        count,
-                        dtype,
-                        nranks,
-                        dst_stream,
-                    )?;
                 }
                 if (api.cuda_set_device)(dst_mem.cuda_dev) != CUDA_SUCCESS
                     || (api.cuda_stream_synchronize)(dst_stream) != CUDA_SUCCESS

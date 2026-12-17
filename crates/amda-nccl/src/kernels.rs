@@ -266,145 +266,216 @@ fn emit_reduce2_kernel(out: &mut String, spec: DtypeSpec) {
 
 fn emit_avg_scale_kernel(out: &mut String, spec: DtypeSpec) {
     let name = format!("amda_nccl_avg_{}", spec.suffix);
-    let vp = spec.reg_p;
     let eb = spec.elem_bytes;
-    let _ = writeln!(
-        out,
-        ".visible .entry {name}(\n\
-         \x20   .param .u64 dst_ptr,\n\
-         \x20   .param .u64 src_ptr,\n\
-         \x20   .param .u64 count,\n\
-         \x20   .param .u32 nranks\n\
-         ) {{\n\
-         \x20   .reg .pred %p<3>;\n\
-         \x20   .reg .b16 %h<3>;\n\
-         \x20   .reg .b32 %r<10>;\n\
-         \x20   .reg .b64 %rd<12>;\n\
-         \x20   .reg {};\n\n\
-         \x20   ld.param.u64 %rd1, [dst_ptr];\n\
-         \x20   ld.param.u64 %rd2, [src_ptr];\n\
-         \x20   ld.param.u64 %rd3, [count];\n\
-         \x20   ld.param.u32 %r5, [nranks];\n\
-         \x20   cvta.to.global.u64 %rd1, %rd1;\n\
-         \x20   cvta.to.global.u64 %rd2, %rd2;\n\n\
-         \x20   mov.u32 %r1, %ctaid.x;\n\
-         \x20   mov.u32 %r2, %ntid.x;\n\
-         \x20   mov.u32 %r3, %tid.x;\n\
-         \x20   mad.lo.u32 %r4, %r1, %r2, %r3;\n\
-         \x20   mov.u32 %r6, %nctaid.x;\n\
-         \x20   mul.lo.u32 %r7, %r6, %r2;\n\
-         \x20   cvt.u64.u32 %rd5, %r4;\n\
-         \x20   cvt.u64.u32 %rd6, %r7;\n\n\
-         $L_{name}_LOOP:\n\
-         \x20   setp.ge.u64 %p1, %rd5, %rd3;\n\
-         \x20   @%p1 bra $L_{name}_EXIT;\n\
-         \x20   mul.lo.u64 %rd7, %rd5, {eb};\n\
-         \x20   add.u64 %rd8, %rd2, %rd7;\n\
-         \x20   add.u64 %rd9, %rd1, %rd7;",
-        spec.reg_decl
+    let _ = writeln!(out, ".visible .entry {name}(");
+    out.push_str(
+        r#"    .param .u64 dst_ptr,
+    .param .u64 src_ptr,
+    .param .u64 count,
+    .param .u32 nranks,
+    .param .u32 grid_blocks
+) {
+    .reg .pred %p<6>;
+    .reg .b16 %h<4>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<24>;
+    .reg .f32 %f<8>;
+    .reg .f64 %d<8>;
+"#,
     );
+    let _ = writeln!(out, "    .reg {};", spec.reg_decl);
+    out.push_str(
+        r#"
+    ld.param.u64 %rd1, [dst_ptr];
+    ld.param.u64 %rd2, [src_ptr];
+    ld.param.u64 %rd3, [count];
+    ld.param.u32 %r5, [nranks];
+    ld.param.u32 %r6, [grid_blocks];
+    cvta.to.global.u64 %rd1, %rd1;
+    cvta.to.global.u64 %rd2, %rd2;
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    mul.lo.u32 %r7, %r6, %r2;
+    cvt.u64.u32 %rd5, %r4;
+    cvt.u64.u32 %rd6, %r7;
+"#,
+    );
+    let _ = writeln!(out, "    mul.lo.u64 %rd10, %rd3, {eb};");
+    let _ = writeln!(out, "$L_{name}_OUTER:");
+    out.push_str("    setp.ge.u64 %p1, %rd5, %rd3;\n");
+    let _ = writeln!(out, "    @%p1 bra $L_{name}_EXIT;");
+    let _ = writeln!(out, "    mul.lo.u64 %rd7, %rd5, {eb};");
+    out.push_str("    add.u64 %rd8, %rd2, %rd7;\n    add.u64 %rd9, %rd1, %rd7;\n    setp.eq.u32 %p2, %r5, 1;\n");
+    let _ = writeln!(out, "    @%p2 bra $L_{name}_COPY;");
 
+    // A single rank copies bits exactly; multiple ranks read a rank-major staging buffer.
     match spec.kind {
-        ElemKind::F16 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.f16 %h1, [%rd8];\n\
-                 \x20   cvt.f32.f16 {vp}1, %h1;\n\
-                 \x20   cvt.rn.f32.u32 {vp}2, %r5;\n\
-                 \x20   div.rn.f32 {vp}3, {vp}1, {vp}2;\n\
-                 \x20   cvt.rn.f16.f32 %h2, {vp}3;\n\
-                 \x20   st.global.f16 [%rd9], %h2;"
-            );
+        ElemKind::F16 => out.push_str("    mov.f32 %f1, 0f00000000;\n"),
+        ElemKind::Bf16 | ElemKind::F32 => {
+            out.push_str("    mov.u32 %r9, 0;\n    cvt.rn.f64.u32 %d1, %r9;\n");
         }
-        ElemKind::Bf16 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.bf16 %h1, [%rd8];\n\
-                 \x20   cvt.f32.bf16 {vp}1, %h1;\n\
-                 \x20   cvt.rn.f32.u32 {vp}2, %r5;\n\
-                 \x20   div.rn.f32 {vp}3, {vp}1, {vp}2;\n\
-                 \x20   cvt.rn.bf16.f32 %h2, {vp}3;\n\
-                 \x20   st.global.bf16 [%rd9], %h2;"
-            );
+        ElemKind::F64 => out.push_str(
+            "    mov.u32 %r9, 0;\n    cvt.rn.f64.u32 %d1, %r9;\n    cvt.rn.f64.u32 %d6, %r9;\n    mov.f64 %d5, 0d7fefffffffffffff;\n",
+        ),
+        ElemKind::S8 | ElemKind::U8 | ElemKind::S32 | ElemKind::U32 => {
+            out.push_str("    mov.b64 %rd12, 0;\n    cvt.u64.u32 %rd14, %r5;\n");
         }
-        ElemKind::F32 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.f32 {vp}1, [%rd8];\n\
-                 \x20   cvt.rn.f32.u32 {vp}2, %r5;\n\
-                 \x20   div.rn.f32 {vp}3, {vp}1, {vp}2;\n\
-                 \x20   st.global.f32 [%rd9], {vp}3;"
-            );
-        }
-        ElemKind::F64 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.f64 {vp}1, [%rd8];\n\
-                 \x20   cvt.rn.f64.u32 {vp}2, %r5;\n\
-                 \x20   div.rn.f64 {vp}3, {vp}1, {vp}2;\n\
-                 \x20   st.global.f64 [%rd9], {vp}3;"
-            );
-        }
-        ElemKind::S8 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.s8 {vp}1, [%rd8];\n\
-                 \x20   div.s32 {vp}3, {vp}1, %r5;\n\
-                 \x20   st.global.s8 [%rd9], {vp}3;"
-            );
-        }
-        ElemKind::U8 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.u8 {vp}1, [%rd8];\n\
-                 \x20   div.u32 {vp}3, {vp}1, %r5;\n\
-                 \x20   st.global.u8 [%rd9], {vp}3;"
-            );
-        }
-        ElemKind::S32 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.s32 {vp}1, [%rd8];\n\
-                 \x20   div.s32 {vp}3, {vp}1, %r5;\n\
-                 \x20   st.global.s32 [%rd9], {vp}3;"
-            );
-        }
-        ElemKind::U32 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.u32 {vp}1, [%rd8];\n\
-                 \x20   div.u32 {vp}3, {vp}1, %r5;\n\
-                 \x20   st.global.u32 [%rd9], {vp}3;"
-            );
-        }
-        ElemKind::S64 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.s64 {vp}1, [%rd8];\n\
-                 \x20   cvt.s64.u32 {vp}2, %r5;\n\
-                 \x20   div.s64 {vp}3, {vp}1, {vp}2;\n\
-                 \x20   st.global.s64 [%rd9], {vp}3;"
-            );
-        }
-        ElemKind::U64 => {
-            let _ = writeln!(
-                out,
-                "    ld.global.u64 {vp}1, [%rd8];\n\
-                 \x20   cvt.u64.u32 {vp}2, %r5;\n\
-                 \x20   div.u64 {vp}3, {vp}1, {vp}2;\n\
-                 \x20   st.global.u64 [%rd9], {vp}3;"
+        ElemKind::S64 | ElemKind::U64 => {
+            out.push_str(
+                "    mov.b64 %rd12, 0;\n    mov.b64 %rd13, 0;\n    cvt.u64.u32 %rd14, %r5;\n",
             );
         }
     }
+    out.push_str("    mov.u32 %r8, 0;\n");
+    let _ = writeln!(out, "$L_{name}_SUM:");
+    out.push_str("    setp.ge.u32 %p2, %r8, %r5;\n");
+    let _ = writeln!(out, "    @%p2 bra $L_{name}_SUM_DONE;");
 
-    let _ = writeln!(
-        out,
-        "    add.u64 %rd5, %rd5, %rd6;\n\
-         \x20   bra $L_{name}_LOOP;\n\
-         $L_{name}_EXIT:\n\
-         \x20   ret;\n\
-         }}\n"
-    );
+    match spec.kind {
+        ElemKind::F16 => out.push_str(
+            r#"    ld.global.f16 %h1, [%rd8];
+    cvt.f32.f16 %f2, %h1;
+    add.f32 %f1, %f1, %f2;
+"#,
+        ),
+        ElemKind::Bf16 => out.push_str(
+            r#"    ld.global.bf16 %h1, [%rd8];
+    cvt.f32.bf16 %f2, %h1;
+    cvt.f64.f32 %d2, %f2;
+    add.f64 %d1, %d1, %d2;
+"#,
+        ),
+        ElemKind::F32 => out.push_str(
+            r#"    ld.global.f32 %v1, [%rd8];
+    cvt.f64.f32 %d2, %v1;
+    add.f64 %d1, %d1, %d2;
+"#,
+        ),
+        ElemKind::F64 => out.push_str(
+            r#"    ld.global.f64 %v1, [%rd8];
+    abs.f64 %d7, %v1;
+    setp.gt.f64 %p3, %d7, %d6;
+    @%p3 mov.f64 %d6, %d7;
+    add.f64 %d1, %d1, %v1;
+"#,
+        ),
+        ElemKind::S8 | ElemKind::S32 => {
+            let _ = writeln!(out, "    ld.global.{} %v1, [%rd8];", spec.ld_st_ty);
+            out.push_str("    cvt.s64.s32 %rd15, %v1;\n    add.s64 %rd12, %rd12, %rd15;\n");
+        }
+        ElemKind::U8 | ElemKind::U32 => {
+            let _ = writeln!(out, "    ld.global.{} %v1, [%rd8];", spec.ld_st_ty);
+            out.push_str("    cvt.u64.u32 %rd15, %v1;\n    add.u64 %rd12, %rd12, %rd15;\n");
+        }
+        ElemKind::S64 => out.push_str(
+            r#"    ld.global.s64 %v1, [%rd8];
+    div.s64 %rd15, %v1, %rd14;
+    mul.lo.s64 %rd16, %rd15, %rd14;
+    sub.s64 %rd17, %v1, %rd16;
+    add.s64 %rd12, %rd12, %rd15;
+    add.s64 %rd13, %rd13, %rd17;
+"#,
+        ),
+        ElemKind::U64 => out.push_str(
+            r#"    ld.global.u64 %v1, [%rd8];
+    div.u64 %rd15, %v1, %rd14;
+    mul.lo.u64 %rd16, %rd15, %rd14;
+    sub.u64 %rd17, %v1, %rd16;
+    add.u64 %rd12, %rd12, %rd15;
+    add.u64 %rd13, %rd13, %rd17;
+"#,
+        ),
+    }
+    out.push_str("    add.u64 %rd8, %rd8, %rd10;\n    add.u32 %r8, %r8, 1;\n");
+    let _ = writeln!(out, "    bra $L_{name}_SUM;");
+    let _ = writeln!(out, "$L_{name}_SUM_DONE:");
+
+    match spec.kind {
+        ElemKind::F16 => out.push_str(r#"    cvt.rn.f32.u32 %f2, %r5;
+    div.rn.f32 %f3, %f1, %f2;
+    cvt.rn.f16.f32 %h2, %f3;
+    st.global.f16 [%rd9], %h2;
+"#),
+        ElemKind::Bf16 => out.push_str(r#"    cvt.rn.f64.u32 %d2, %r5;
+    div.rn.f64 %d3, %d1, %d2;
+    cvt.rn.f32.f64 %f3, %d3;
+    cvt.rn.bf16.f32 %h2, %f3;
+    st.global.bf16 [%rd9], %h2;
+"#),
+        ElemKind::F32 => out.push_str(r#"    cvt.rn.f64.u32 %d2, %r5;
+    div.rn.f64 %d3, %d1, %d2;
+    cvt.rn.f32.f64 %v2, %d3;
+    st.global.f32 [%rd9], %v2;
+"#),
+        ElemKind::F64 => {
+            // The raw path preserves tiny values. A finite-input overflow is
+            // recomputed relative to the largest input so the mean stays finite.
+            out.push_str(
+                "    cvt.rn.f64.u32 %d2, %r5;\n    abs.f64 %d7, %d1;\n    setp.gt.f64 %p3, %d7, %d5;\n",
+            );
+            let _ = writeln!(out, "    @!%p3 bra $L_{name}_RAW_MEAN;");
+            out.push_str("    setp.gt.f64 %p4, %d6, %d5;\n");
+            let _ = writeln!(out, "    @%p4 bra $L_{name}_RAW_MEAN;");
+            out.push_str(
+                "    add.u64 %rd8, %rd2, %rd7;\n    mov.u32 %r8, 0;\n    mov.u32 %r9, 0;\n    cvt.rn.f64.u32 %d4, %r9;\n",
+            );
+            let _ = writeln!(out, "$L_{name}_RATIO_SUM:");
+            out.push_str("    setp.ge.u32 %p2, %r8, %r5;\n");
+            let _ = writeln!(out, "    @%p2 bra $L_{name}_RATIO_DONE;");
+            out.push_str(
+                "    ld.global.f64 %v1, [%rd8];\n    div.rn.f64 %d3, %v1, %d6;\n    add.f64 %d4, %d4, %d3;\n    add.u64 %rd8, %rd8, %rd10;\n    add.u32 %r8, %r8, 1;\n",
+            );
+            let _ = writeln!(out, "    bra $L_{name}_RATIO_SUM;");
+            let _ = writeln!(out, "$L_{name}_RATIO_DONE:");
+            out.push_str("    div.rn.f64 %d4, %d4, %d2;\n    mul.rn.f64 %d1, %d4, %d6;\n");
+            let _ = writeln!(out, "    bra $L_{name}_F64_STORE;");
+            let _ = writeln!(out, "$L_{name}_RAW_MEAN:");
+            out.push_str("    div.rn.f64 %d1, %d1, %d2;\n");
+            let _ = writeln!(out, "$L_{name}_F64_STORE:");
+            out.push_str("    st.global.f64 [%rd9], %d1;\n");
+        }
+        ElemKind::S8 | ElemKind::S32 => {
+            out.push_str("    div.s64 %rd18, %rd12, %rd14;\n    cvt.s32.s64 %v2, %rd18;\n");
+            let _ = writeln!(out, "    st.global.{} [%rd9], %v2;", spec.ld_st_ty);
+        }
+        ElemKind::U8 | ElemKind::U32 => {
+            out.push_str("    div.u64 %rd18, %rd12, %rd14;\n    cvt.u32.u64 %v2, %rd18;\n");
+            let _ = writeln!(out, "    st.global.{} [%rd9], %v2;", spec.ld_st_ty);
+        }
+        ElemKind::S64 => {
+            out.push_str(r#"    div.s64 %rd15, %rd13, %rd14;
+    mul.lo.s64 %rd16, %rd15, %rd14;
+    sub.s64 %rd17, %rd13, %rd16;
+    add.s64 %rd18, %rd12, %rd15;
+    setp.gt.s64 %p3, %rd18, 0;
+"#);
+            let _ = writeln!(out, "    @!%p3 bra $L_{name}_CHECK_NEG;");
+            out.push_str("    setp.lt.s64 %p4, %rd17, 0;\n    @%p4 sub.s64 %rd18, %rd18, 1;\n");
+            let _ = writeln!(out, "$L_{name}_CHECK_NEG:");
+            out.push_str("    setp.lt.s64 %p3, %rd18, 0;\n");
+            let _ = writeln!(out, "    @!%p3 bra $L_{name}_STORE_SIGNED;");
+            out.push_str("    setp.gt.s64 %p4, %rd17, 0;\n    @%p4 add.s64 %rd18, %rd18, 1;\n");
+            let _ = writeln!(out, "$L_{name}_STORE_SIGNED:");
+            out.push_str("    st.global.s64 [%rd9], %rd18;\n");
+        }
+        ElemKind::U64 => out.push_str("    div.u64 %rd15, %rd13, %rd14;\n    add.u64 %rd18, %rd12, %rd15;\n    st.global.u64 [%rd9], %rd18;\n"),
+    }
+    let _ = writeln!(out, "    bra $L_{name}_NEXT;");
+    let _ = writeln!(out, "$L_{name}_COPY:");
+    let reg = if matches!(spec.kind, ElemKind::F16 | ElemKind::Bf16) {
+        "%h1"
+    } else {
+        "%v1"
+    };
+    let _ = writeln!(out, "    ld.global.{} {reg}, [%rd8];", spec.ld_st_ty);
+    let _ = writeln!(out, "    st.global.{} [%rd9], {reg};", spec.ld_st_ty);
+    let _ = writeln!(out, "$L_{name}_NEXT:");
+    out.push_str("    add.u64 %rd5, %rd5, %rd6;\n");
+    let _ = writeln!(out, "    bra $L_{name}_OUTER;");
+    let _ = writeln!(out, "$L_{name}_EXIT:");
+    out.push_str("    ret;\n}\n");
 }
 
 /// NUL-terminated PTX module containing all `amda_nccl_reduce_*` and `amda_nccl_avg_*` kernels.
