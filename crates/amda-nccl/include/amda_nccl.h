@@ -78,6 +78,10 @@ typedef enum {
 
 ncclResult_t ncclGetVersion(int *version);
 ncclResult_t ncclGetUniqueId(ncclUniqueId *uniqueId);
+/* AMDA supports InitRank ranks in one process (separate threads) and InitAll in
+ * one process. Cross-process InitRank returns ncclInvalidUsage. Missing local
+ * ranks return ncclInvalidUsage after AMDA_NCCL_INIT_TIMEOUT_MS (default 30000
+ * ms, capped at 3600000 ms). Retry with a fresh unique ID. */
 ncclResult_t ncclCommInitRank(ncclComm_t *comm, int nranks, ncclUniqueId commId, int rank);
 ncclResult_t ncclCommInitAll(ncclComm_t *comm, int ndev, const int *devlist);
 ncclResult_t ncclCommFinalize(ncclComm_t comm);

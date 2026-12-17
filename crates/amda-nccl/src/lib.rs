@@ -13,13 +13,17 @@
 
 pub mod kernels;
 
+#[cfg(test)]
+mod rank_init_tests;
+
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 pub const NCCL_VERSION_CODE: c_int = 22105;
 pub const NCCL_UNIQUE_ID_BYTES: usize = 128;
@@ -447,6 +451,9 @@ fn resolve_cuda() -> Result<&'static NcclCudaDispatchTable, NcclResultT> {
 }
 
 static UNIQUE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+const UNIQUE_ID_MAGIC: &[u8; 8] = b"AMDANCCL";
+const DEFAULT_INIT_TIMEOUT_MS: u64 = 30_000;
+const MAX_INIT_TIMEOUT_MS: u64 = 3_600_000;
 
 #[derive(Clone, Copy)]
 struct DeviceNcclKernels {
@@ -580,6 +587,7 @@ struct Clique {
     nranks: usize,
     members: Mutex<Vec<Option<Arc<CliqueMember>>>>,
     init_cv: Condvar,
+    init_failed: AtomicBool,
     mt_round: Mutex<MultiThreadRound>,
     mt_cv: Condvar,
     xgmi: Mutex<Option<XgmiStateSlot>>,
@@ -593,6 +601,7 @@ impl Clique {
             nranks,
             members: Mutex::new(init_members),
             init_cv: Condvar::new(),
+            init_failed: AtomicBool::new(false),
             mt_round: Mutex::new(MultiThreadRound {
                 epoch: 1,
                 submissions: vec![None; nranks],
@@ -700,6 +709,23 @@ fn unique_id_key(id: &NcclUniqueId) -> [u8; 32] {
         *dst = src as u8;
     }
     k
+}
+
+fn unique_id_is_local(key: &[u8; 32]) -> bool {
+    let mut pid_bytes = [0u8; 8];
+    pid_bytes.copy_from_slice(&key[8..16]);
+    key.starts_with(UNIQUE_ID_MAGIC)
+        && u64::from_le_bytes(pid_bytes) == u64::from(std::process::id())
+}
+
+fn init_rank_timeout() -> Duration {
+    let millis = std::env::var("AMDA_NCCL_INIT_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(DEFAULT_INIT_TIMEOUT_MS)
+        .min(MAX_INIT_TIMEOUT_MS);
+    Duration::from_millis(millis)
 }
 
 struct SavedDeviceGuard<'a> {
@@ -1882,6 +1908,32 @@ fn submit_collective_op(
     }
 }
 
+fn abort_incomplete_clique(clique: &Arc<Clique>, key: &[u8; 32]) -> Result<(), NcclResultT> {
+    // Registration takes the global lock before the members lock. Keep that
+    // order here after the timed wait releases its members guard.
+    let mut st = nccl_state().lock().expect("nccl state lock");
+    let members = clique.members.lock().expect("clique members lock");
+    if clique.init_failed.load(Ordering::Acquire) {
+        return Err(NcclResultT::ncclInvalidUsage);
+    }
+    if members.iter().all(Option::is_some) {
+        return Ok(());
+    }
+    clique.init_failed.store(true, Ordering::Release);
+    if st
+        .pending_cliques
+        .get(key)
+        .is_some_and(|pending| Arc::ptr_eq(pending, clique))
+    {
+        st.pending_cliques.remove(key);
+    }
+    st.comms.retain(|_, entry| !Arc::ptr_eq(&entry.clique, clique));
+    drop(members);
+    drop(st);
+    clique.init_cv.notify_all();
+    Err(NcclResultT::ncclInvalidUsage)
+}
+
 fn register_rank_in_clique(
     api: &NcclCudaDispatchTable,
     out_comm: *mut NcclCommT,
@@ -1889,7 +1941,7 @@ fn register_rank_in_clique(
     key: [u8; 32],
     rank: usize,
     cuda_dev: c_int,
-    wait_for_peers: bool,
+    wait_timeout: Option<Duration>,
 ) -> Result<(), NcclResultT> {
     let (clique, comm_handle) = {
         let mut st = nccl_state().lock().expect("nccl state lock");
@@ -1909,6 +1961,9 @@ fn register_rank_in_clique(
             scratch: Mutex::new(DeviceScratch { ptr: 0, cap: 0 }),
         });
         let mut mg = clique.members.lock().expect("clique members lock");
+        if clique.init_failed.load(Ordering::Acquire) {
+            return Err(NcclResultT::ncclInvalidUsage);
+        }
         if mg[rank].is_some() {
             return Err(NcclResultT::ncclInvalidUsage);
         }
@@ -1933,10 +1988,23 @@ fn register_rank_in_clique(
         (clique, comm_handle)
     };
 
-    if wait_for_peers && nranks > 1 {
-        let mut mg = clique.members.lock().expect("clique members lock");
-        while !mg.iter().all(Option::is_some) {
-            mg = clique.init_cv.wait(mg).expect("init_cv wait");
+    if let Some(timeout) = wait_timeout.filter(|_| nranks > 1) {
+        let members = clique.members.lock().expect("clique members lock");
+        let (members, _) = clique
+            .init_cv
+            .wait_timeout_while(members, timeout, |members| {
+                !clique.init_failed.load(Ordering::Acquire)
+                    && !members.iter().all(Option::is_some)
+            })
+            .expect("init_cv wait");
+        let failed = clique.init_failed.load(Ordering::Acquire);
+        let complete = members.iter().all(Option::is_some);
+        drop(members);
+        if failed {
+            return Err(NcclResultT::ncclInvalidUsage);
+        }
+        if !complete {
+            abort_incomplete_clique(&clique, &key)?;
         }
     }
 
@@ -1979,7 +2047,7 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
                     key,
                     rank,
                     cuda_dev,
-                    false,
+                    None,
                 )?;
                 if !init_keys.contains(&key) {
                     init_keys.push(key);
@@ -2119,7 +2187,7 @@ pub extern "C" fn ncclGetUniqueId(uniqueId: *mut NcclUniqueId) -> NcclResultT {
         let seq = UNIQUE_ID_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = u64::from(std::process::id());
         let mut raw = [0u8; NCCL_UNIQUE_ID_BYTES];
-        raw[0..8].copy_from_slice(b"AMDANCCL");
+        raw[0..8].copy_from_slice(UNIQUE_ID_MAGIC);
         raw[8..16].copy_from_slice(&pid.to_le_bytes());
         raw[16..24].copy_from_slice(&seq.to_le_bytes());
         raw[24..32].copy_from_slice(&0xA55A_6464_2215_0001u64.to_le_bytes());
@@ -2143,6 +2211,10 @@ pub extern "C" fn ncclCommInitRank(
         if comm.is_null() || nranks <= 0 || rank < 0 || rank >= nranks {
             return Err(NcclResultT::ncclInvalidArgument);
         }
+        let key = unique_id_key(&commId);
+        if nranks > 1 && !unique_id_is_local(&key) {
+            return Err(NcclResultT::ncclInvalidUsage);
+        }
         let api = resolve_cuda()?;
         let mut dev_count: c_int = 0;
         if (api.cuda_get_device_count)(&mut dev_count) != CUDA_SUCCESS || dev_count <= 0 {
@@ -2152,7 +2224,6 @@ pub extern "C" fn ncclCommInitRank(
         if (api.cuda_get_device)(&mut cur_dev) != CUDA_SUCCESS {
             return Err(NcclResultT::ncclUnhandledCudaError);
         }
-        let key = unique_id_key(&commId);
         if GROUP_DEPTH.with(Cell::get) > 0 {
             GROUP_QUEUE.with(|q| {
                 q.borrow_mut().push(GroupedOp::InitRank {
@@ -2172,7 +2243,7 @@ pub extern "C" fn ncclCommInitRank(
             key,
             rank as usize,
             cur_dev,
-            true,
+            Some(init_rank_timeout()),
         )
     })
 }
@@ -2216,7 +2287,7 @@ pub extern "C" fn ncclCommInitAll(
             if (api.cuda_set_device)(d) != CUDA_SUCCESS {
                 return Err(NcclResultT::ncclUnhandledCudaError);
             }
-            register_rank_in_clique(api, unsafe { comm.add(r) }, n, key, r, d, false)?;
+            register_rank_in_clique(api, unsafe { comm.add(r) }, n, key, r, d, None)?;
         }
         Ok(())
     })

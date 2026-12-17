@@ -2155,6 +2155,8 @@ fn cmd_doctor() -> Result<(), String> {
             max_bw
         );
     }
+    println!("  Rank scope      : same-process threads or ncclCommInitAll; cross-process ncclCommInitRank unsupported");
+    println!("  Init wait       : AMDA_NCCL_INIT_TIMEOUT_MS (default 30000 ms, max 3600000 ms; missing ranks return ncclInvalidUsage)");
 
     // 4. Compiler, Embedded AOT, & Upstream Clang `.cu` Frontend
     let aot = aot_bundle_summary();
@@ -2183,7 +2185,7 @@ fn cmd_doctor() -> Result<(), String> {
         tc.clang_cxx.as_deref().map_or("none".to_owned(), |p| p.display().to_string()),
     );
 
-    println!("\nDoctor Summary    : HEALTHY (ready for CUDA / cuBLAS / cuBLASLt / NCCL / NVML workloads)");
+    println!("\nDoctor Summary    : HEALTHY (ready for CUDA / cuBLAS / cuBLASLt / same-process NCCL / NVML workloads)");
     Ok(())
 }
 
