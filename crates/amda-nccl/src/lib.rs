@@ -660,6 +660,7 @@ fn nccl_state() -> &'static Mutex<GlobalNcclState> {
 }
 
 enum GroupedOp {
+    InvalidRankId,
     InitRank {
         out_comm: usize,
         nranks: usize,
@@ -2023,6 +2024,15 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
     if ops.is_empty() {
         return Ok(());
     }
+    // Dynamic errors in a group are reported by ncclGroupEnd. Reject foreign
+    // rank IDs before registering any communicator from this group.
+    if ops.iter().any(|op| {
+        matches!(op, GroupedOp::InvalidRankId)
+            || matches!(op, GroupedOp::InitRank { nranks, key, .. }
+                if *nranks > 1 && !unique_id_is_local(key))
+    }) {
+        return Err(NcclResultT::ncclInvalidUsage);
+    }
     let api = resolve_cuda()?;
 
     let mut init_keys = Vec::new();
@@ -2033,6 +2043,7 @@ fn flush_grouped_ops() -> Result<(), NcclResultT> {
 
     for op in ops {
         match op {
+            GroupedOp::InvalidRankId => return Err(NcclResultT::ncclInvalidUsage),
             GroupedOp::InitRank {
                 out_comm,
                 nranks,
@@ -2212,7 +2223,12 @@ pub extern "C" fn ncclCommInitRank(
             return Err(NcclResultT::ncclInvalidArgument);
         }
         let key = unique_id_key(&commId);
+        let grouped = GROUP_DEPTH.with(Cell::get) > 0;
         if nranks > 1 && !unique_id_is_local(&key) {
+            if grouped {
+                GROUP_QUEUE.with(|queue| queue.borrow_mut().push(GroupedOp::InvalidRankId));
+                return Ok(());
+            }
             return Err(NcclResultT::ncclInvalidUsage);
         }
         let api = resolve_cuda()?;
@@ -2224,7 +2240,7 @@ pub extern "C" fn ncclCommInitRank(
         if (api.cuda_get_device)(&mut cur_dev) != CUDA_SUCCESS {
             return Err(NcclResultT::ncclUnhandledCudaError);
         }
-        if GROUP_DEPTH.with(Cell::get) > 0 {
+        if grouped {
             GROUP_QUEUE.with(|q| {
                 q.borrow_mut().push(GroupedOp::InitRank {
                     out_comm: comm as usize,

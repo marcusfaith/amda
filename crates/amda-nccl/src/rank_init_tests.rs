@@ -1,14 +1,19 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-#[test]
-fn foreign_process_unique_id_is_rejected_before_grouping() {
+fn foreign_process_id() -> NcclUniqueId {
     let mut id = NcclUniqueId::default();
     assert_eq!(ncclGetUniqueId(&mut id), NcclResultT::ncclSuccess);
     let foreign_pid = u64::from(std::process::id()) + 1;
     for (slot, byte) in id.internal[8..16].iter_mut().zip(foreign_pid.to_le_bytes()) {
         *slot = byte as c_char;
     }
+    id
+}
+
+#[test]
+fn foreign_process_unique_id_is_rejected_at_group_end() {
+    let id = foreign_process_id();
     let key = unique_id_key(&id);
 
     let sentinel = 0x12345usize as NcclCommT;
@@ -17,8 +22,23 @@ fn foreign_process_unique_id_is_rejected_before_grouping() {
     let status = ncclCommInitRank(&mut comm, 2, id, 0);
     let group_status = ncclGroupEnd();
 
+    assert_eq!(status, NcclResultT::ncclSuccess);
+    assert_eq!(group_status, NcclResultT::ncclInvalidUsage);
+    assert_eq!(comm, sentinel);
+    let st = nccl_state().lock().expect("nccl state lock");
+    assert!(!st.pending_cliques.contains_key(&key));
+    assert!(!st.comms.values().any(|entry| entry.clique_key == key));
+}
+
+#[test]
+fn foreign_process_unique_id_is_rejected_without_group() {
+    let id = foreign_process_id();
+    let key = unique_id_key(&id);
+    let sentinel = 0x56789usize as NcclCommT;
+    let mut comm = sentinel;
+    let status = ncclCommInitRank(&mut comm, 2, id, 0);
+
     assert_eq!(status, NcclResultT::ncclInvalidUsage);
-    assert_eq!(group_status, NcclResultT::ncclSuccess);
     assert_eq!(comm, sentinel);
     let st = nccl_state().lock().expect("nccl state lock");
     assert!(!st.pending_cliques.contains_key(&key));
