@@ -872,6 +872,8 @@ pub const GEMM_KERNELS_PTX: &str = concat!(
         add.u64 %rd16, %rd6, %rd15;
 
         mov.f32 %f3, 0f00000000;
+        setp.eq.f32 %p3, %f1, 0f00000000;
+        @%p3 bra $L_AFTER_LOOP;
         setp.eq.u32 %p3, %r2, 0;
         @%p3 bra $L_AFTER_LOOP;
 

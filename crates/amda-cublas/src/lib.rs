@@ -3655,8 +3655,9 @@ pub extern "C" fn cublasSgemv_v2(
         let a_val = unsafe { *alpha };
         let b_val = unsafe { *beta };
 
-        // Fast path: unit-strided vectors route directly through `amda_gemm_f32` with `n = 1`.
-        if incx == 1 && incy == 1 {
+        // Zero alpha must skip A/x reads even when unit strides would select fast GEMM.
+        // The strided kernel handles that case for every vector increment.
+        if incx == 1 && incy == 1 && a_val != 0.0 {
             return dispatch_gemm(
                 handle,
                 trans,
