@@ -408,8 +408,10 @@ fn probe_drm_telemetry_in(sysfs_root: &Path, dev_idx: usize) -> DrmTelemetry {
         for hw in hw_paths {
             if let Ok(raw) = fs::read_to_string(hw.join("temp1_input")) {
                 if let Ok(millic) = raw.trim().parse::<i32>() {
-                    temp_c = Some((millic.max(0) as c_uint) / 1000);
-                    break;
+                    if millic >= 0 {
+                        temp_c = Some((millic as c_uint) / 1000);
+                        break;
+                    }
                 }
             }
         }
@@ -427,6 +429,38 @@ fn probe_linux_drm_telemetry(dev_idx: usize) -> DrmTelemetry {
         return DrmTelemetry::default();
     };
     probe_drm_telemetry_in(root, dev_idx)
+}
+
+fn memory_info_from_telemetry(
+    total: u64,
+    telemetry: DrmTelemetry,
+) -> Result<NvmlMemoryT, NvmlReturnT> {
+    let used = telemetry
+        .vram_used
+        .ok_or(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)?
+        .min(total);
+    Ok(NvmlMemoryT {
+        total,
+        free: total.saturating_sub(used),
+        used,
+    })
+}
+
+fn temperature_from_telemetry(telemetry: DrmTelemetry) -> Result<c_uint, NvmlReturnT> {
+    telemetry
+        .temp_c
+        .ok_or(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+}
+
+fn utilization_from_telemetry(telemetry: DrmTelemetry) -> Result<NvmlUtilizationT, NvmlReturnT> {
+    Ok(NvmlUtilizationT {
+        gpu: telemetry
+            .gpu_busy
+            .ok_or(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)?,
+        memory: telemetry
+            .mem_busy
+            .ok_or(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)?,
+    })
 }
 
 fn probe_pci_info_in(
@@ -609,17 +643,17 @@ pub extern "C" fn nvmlDeviceGetMemoryInfo(
         }
         let (idx, info) = get_runtime_and_device(device)?;
         let total = info.vram_bytes;
-        let used = if info.backend_name == "mock-virtual-gpu" {
-            0
+        let out = if info.backend_name == "mock-virtual-gpu" {
+            NvmlMemoryT {
+                total,
+                free: total,
+                used: 0,
+            }
         } else {
-            probe_linux_drm_telemetry(idx)
-                .vram_used
-                .unwrap_or(0)
-                .min(total)
+            memory_info_from_telemetry(total, probe_linux_drm_telemetry(idx))?
         };
-        let free = total.saturating_sub(used);
         unsafe {
-            *memory = NvmlMemoryT { total, free, used };
+            *memory = out;
         }
         Ok(())
     })
@@ -652,7 +686,7 @@ pub extern "C" fn nvmlDeviceGetTemperature(
         let reading = if info.backend_name == "mock-virtual-gpu" {
             42
         } else {
-            probe_linux_drm_telemetry(idx).temp_c.unwrap_or(42)
+            temperature_from_telemetry(probe_linux_drm_telemetry(idx))?
         };
         unsafe {
             *temp = reading;
@@ -674,8 +708,8 @@ pub extern "C" fn nvmlDeviceGetUtilizationRates(
         let (gpu, memory) = if info.backend_name == "mock-virtual-gpu" {
             (0, 0)
         } else {
-            let tel = probe_linux_drm_telemetry(idx);
-            (tel.gpu_busy.unwrap_or(0), tel.mem_busy.unwrap_or(0))
+            let tel = utilization_from_telemetry(probe_linux_drm_telemetry(idx))?;
+            (tel.gpu, tel.memory)
         };
         unsafe {
             *utilization = NvmlUtilizationT { gpu, memory };
@@ -926,6 +960,103 @@ MODALIAS=pci:v00001002d000074A1
     }
 
     #[test]
+    fn missing_and_partial_drm_telemetry_is_unavailable() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "amda_nvml_missing_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_root).unwrap();
+
+        let empty = probe_drm_telemetry_in(&tmp_root, 0);
+        assert_eq!(empty, DrmTelemetry::default());
+        assert!(matches!(
+            memory_info_from_telemetry(1024, empty),
+            Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+        ));
+        assert_eq!(
+            temperature_from_telemetry(empty),
+            Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+        );
+        assert!(matches!(
+            utilization_from_telemetry(empty),
+            Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+        ));
+
+        let device = tmp_root.join("class/drm/card0/device");
+        fs::create_dir_all(device.join("hwmon/hwmon0")).unwrap();
+        fs::write(device.join("vendor"), "0x1002\n").unwrap();
+        fs::write(device.join("mem_info_vram_used"), "0\n").unwrap();
+        fs::write(device.join("gpu_busy_percent"), "0\n").unwrap();
+        fs::write(device.join("hwmon/hwmon0/temp1_input"), "-2000\n").unwrap();
+
+        let partial = probe_drm_telemetry_in(&tmp_root, 0);
+        assert_eq!(partial.vram_used, Some(0));
+        assert_eq!(partial.temp_c, None);
+        let memory = memory_info_from_telemetry(1024, partial).unwrap();
+        assert_eq!((memory.total, memory.free, memory.used), (1024, 1024, 0));
+        assert_eq!(
+            temperature_from_telemetry(partial),
+            Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+        );
+        assert!(matches!(
+            utilization_from_telemetry(partial),
+            Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+        ));
+
+        fs::write(device.join("mem_busy_percent"), "0\n").unwrap();
+        fs::write(device.join("hwmon/hwmon0/temp1_input"), "58000\n").unwrap();
+        let complete = probe_drm_telemetry_in(&tmp_root, 0);
+        assert_eq!(temperature_from_telemetry(complete), Ok(58));
+        let util = utilization_from_telemetry(complete).unwrap();
+        assert_eq!((util.gpu, util.memory), (0, 0));
+
+        fs::remove_dir_all(&tmp_root).unwrap();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn real_device_queries_preserve_outputs_without_telemetry() {
+        let _guard = NVML_TEST_LOCK.lock().unwrap();
+        assert_eq!(nvmlInit_v2(), NvmlReturnT::NVML_SUCCESS);
+        let original_backend = {
+            let mut st = state().lock().unwrap();
+            let device = &mut st.devices.as_mut().unwrap()[0];
+            std::mem::replace(&mut device.backend_name, "kfd")
+        };
+        let dev = 1 as NvmlDeviceT;
+        let mut memory = NvmlMemoryT {
+            total: 11,
+            free: 22,
+            used: 33,
+        };
+        let memory_status = nvmlDeviceGetMemoryInfo(dev, &mut memory);
+        let mut temp = 77;
+        let temp_status = nvmlDeviceGetTemperature(
+            dev,
+            NvmlTemperatureSensorsT::NVML_TEMPERATURE_GPU,
+            &mut temp,
+        );
+        let mut utilization = NvmlUtilizationT { gpu: 88, memory: 99 };
+        let utilization_status = nvmlDeviceGetUtilizationRates(dev, &mut utilization);
+        {
+            let mut st = state().lock().unwrap();
+            st.devices.as_mut().unwrap()[0].backend_name = original_backend;
+        }
+        assert_eq!(nvmlShutdown(), NvmlReturnT::NVML_SUCCESS);
+
+        assert_eq!(memory_status, NvmlReturnT::NVML_ERROR_NOT_SUPPORTED);
+        assert_eq!((memory.total, memory.free, memory.used), (11, 22, 33));
+        assert_eq!(temp_status, NvmlReturnT::NVML_ERROR_NOT_SUPPORTED);
+        assert_eq!(temp, 77);
+        assert_eq!(utilization_status, NvmlReturnT::NVML_ERROR_NOT_SUPPORTED);
+        assert_eq!((utilization.gpu, utilization.memory), (88, 99));
+    }
+
+    #[test]
     fn synthetic_sysfs_kfd_render_minor_and_drm_fallback_end_to_end() {
         let tmp_root = std::env::temp_dir().join(format!(
             "amda_nvml_sysfs_test_{}_{}",
@@ -997,7 +1128,7 @@ MODALIAS=pci:v00001002d000074A1
                 vram_used: Some(1_073_741_824),
                 gpu_busy: None,
                 mem_busy: None,
-                temp_c: Some(0),
+                temp_c: None,
             }
         );
         let pci0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx942);

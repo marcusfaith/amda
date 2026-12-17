@@ -109,17 +109,30 @@ int main(void) {
     unsigned int temp_c = 0;
     CHECK_NVML(nvmlDeviceGetName(nvml_dev, dev_name, sizeof(dev_name)));
     CHECK_NVML(nvmlDeviceGetUUID(nvml_dev, uuid, sizeof(uuid)));
-    CHECK_NVML(nvmlDeviceGetMemoryInfo(nvml_dev, &mem_info));
-    CHECK_NVML(nvmlDeviceGetTemperature(nvml_dev, NVML_TEMPERATURE_GPU, &temp_c));
+    nvmlReturn_t mem_status = nvmlDeviceGetMemoryInfo(nvml_dev, &mem_info);
+    nvmlReturn_t temp_status = nvmlDeviceGetTemperature(nvml_dev, NVML_TEMPERATURE_GPU, &temp_c);
+    if (mem_status != NVML_ERROR_NOT_SUPPORTED) {
+        CHECK_NVML(mem_status);
+    }
+    if (temp_status != NVML_ERROR_NOT_SUPPORTED) {
+        CHECK_NVML(temp_status);
+    }
     CHECK_NVML(nvmlDeviceGetPciInfo_v2(nvml_dev, &pci_info));
 
     /* 2. CUDA Runtime device properties & pinned host buffers */
     struct cudaDeviceProp_st prop;
     memset(&prop, 0, sizeof(prop));
     CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
-    printf("AMDA Mini-LLM MVP: %s | UUID=%s | PCI=%s | Temp=%uC | CUs=%d | VRAM=%llu MiB\n",
-           dev_name, uuid, pci_info.busId, temp_c,
-           prop.multiProcessorCount, mem_info.total / (1024ULL * 1024ULL));
+    char temp_text[32] = "unavailable";
+    char vram_text[32] = "unavailable";
+    if (temp_status == NVML_SUCCESS) {
+        snprintf(temp_text, sizeof(temp_text), "%uC", temp_c);
+    }
+    if (mem_status == NVML_SUCCESS) {
+        snprintf(vram_text, sizeof(vram_text), "%llu MiB", mem_info.total / (1024ULL * 1024ULL));
+    }
+    printf("AMDA Mini-LLM MVP: %s | UUID=%s | PCI=%s | Temp=%s | CUs=%d | VRAM=%s\n",
+           dev_name, uuid, pci_info.busId, temp_text, prop.multiProcessorCount, vram_text);
 
     /* Compute 4 rows x 32 logits via column-major cuBLAS GEMM (m=32, n=4, k=16), then row_softmax */
     const int ROWS = 4;
