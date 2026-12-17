@@ -10142,6 +10142,24 @@ fn sanitize_llvm_ident(s: &str) -> String {
 impl IrModule {
     /// Serializes this [`IrModule`] into a compact deterministic byte stream.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.encode().buf
+    }
+
+    /// Uses a new cache namespace only when native grid-count lowering matters.
+    /// The bytes embedded in HSACO remain exactly `to_bytes()`.
+    pub(crate) fn to_cache_bytes(&self) -> Vec<u8> {
+        let mut w = self.encode();
+        if w.uses_nctaid {
+            w.bytes(crate::cache::GRID_COUNT_CACHE_MARKER);
+        }
+        w.buf
+    }
+
+    pub(crate) fn uses_nctaid(&self) -> bool {
+        self.encode().uses_nctaid
+    }
+
+    fn encode(&self) -> BinWriter {
         let mut w = BinWriter::default();
         w.bytes(&IR_BINARY_MAGIC);
         w.str(self.target.as_str());
@@ -10149,7 +10167,7 @@ impl IrModule {
         for k in &self.kernels {
             write_kernel(&mut w, k);
         }
-        w.buf
+        w
     }
 
     /// Deserializes an [`IrModule`] previously produced by [`IrModule::to_bytes`].
@@ -10969,6 +10987,12 @@ fn write_operand(w: &mut BinWriter, op: &IrOperand) {
             w.u64(v.to_bits());
         }
         IrOperand::Special(s) => {
+            if matches!(
+                *s,
+                SpecialReg::NctaIdX | SpecialReg::NctaIdY | SpecialReg::NctaIdZ
+            ) {
+                w.uses_nctaid = true;
+            }
             w.u8(5);
             w.u8(*s as u8);
         }
@@ -11006,6 +11030,7 @@ fn read_operand(r: &mut BinReader<'_>) -> Result<IrOperand, CompileError> {
 #[derive(Default)]
 struct BinWriter {
     buf: Vec<u8>,
+    uses_nctaid: bool,
 }
 
 impl BinWriter {

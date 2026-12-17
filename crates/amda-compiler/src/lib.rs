@@ -192,6 +192,23 @@ impl Default for Compiler {
     }
 }
 
+fn single_kernel_key_payload(
+    module_digest: &[u8; 32],
+    kernel_name: &str,
+    uses_nctaid: bool,
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(64 + kernel_name.len());
+    payload.extend_from_slice(b"single-kernel\0");
+    payload.extend_from_slice(module_digest);
+    payload.push(0);
+    payload.extend_from_slice(kernel_name.as_bytes());
+    if uses_nctaid {
+        // The module digest does not reveal the old native grid-count bug.
+        payload.extend_from_slice(cache::GRID_COUNT_CACHE_MARKER);
+    }
+    payload
+}
+
 impl Compiler {
     /// Creates a compiler backed by the environment-configured artifact cache.
     pub fn new() -> Self {
@@ -354,7 +371,7 @@ impl Compiler {
         target: IsaTarget,
         tier: CompileTier,
     ) -> Result<CompiledArtifact, CompileError> {
-        let ir_bytes = ir.to_bytes();
+        let ir_bytes = ir.to_cache_bytes();
         let aot_key = ArtifactCache::compute_aot_key(target, tier, &ir_bytes);
         if let Some(aot_hsaco) = lookup_aot_hsaco(&aot_key) {
             if let Ok(art) = self.hydrate_cached_artifact(aot_hsaco, None, Some(ir), target, tier) {
@@ -408,13 +425,8 @@ impl Compiler {
             kernels: vec![ptx_kernel.clone()],
         };
 
-        let mut key_payload = Vec::with_capacity(48 + kernel_name.len());
-        key_payload.extend_from_slice(b"single-kernel\0");
-        key_payload.extend_from_slice(module_digest);
-        key_payload.push(0);
-        key_payload.extend_from_slice(kernel_name.as_bytes());
-
         let ir = lower_ptx_to_ir(&single_ptx, target)?;
+        let key_payload = single_kernel_key_payload(module_digest, kernel_name, ir.uses_nctaid());
         let aot_candidates: &[CompileTier] = match policy {
             TierPolicy::ForceTier0 => &[CompileTier::Tier0Fast],
             TierPolicy::ForceTier1 => &[CompileTier::Tier1Optimizing],
@@ -460,11 +472,13 @@ impl Compiler {
         target: IsaTarget,
         policy: TierPolicy,
     ) -> Result<CompiledArtifact, CompileError> {
-        let mut key_payload = Vec::with_capacity(48 + kernel_name.len());
-        key_payload.extend_from_slice(b"single-kernel\0");
-        key_payload.extend_from_slice(module_digest);
-        key_payload.push(0);
-        key_payload.extend_from_slice(kernel_name.as_bytes());
+        // A raw mention must skip old AOT and disk entries before parsing.
+        // The parsed path can recover old keys when only a comment or sibling used it.
+        let key_payload = single_kernel_key_payload(
+            module_digest,
+            kernel_name,
+            cache::source_may_use_nctaid(ptx_src.as_bytes()),
+        );
 
         let tier_candidates: &[CompileTier] = match policy {
             TierPolicy::ForceTier0 => &[CompileTier::Tier0Fast],

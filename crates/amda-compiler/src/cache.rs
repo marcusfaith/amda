@@ -10,8 +10,27 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-/// Cache namespace epoch bumped whenever HSACO ABI or IR serialization layout changes.
+/// Cache namespace for artifacts unaffected by grid-count lowering.
 pub const COMPILER_CACHE_EPOCH: &str = "amda-compiler-v0.8.0-m8b";
+
+/// Native `%nctaid` previously read total AQL work-items as block counts.
+/// Retain the old namespace for other sources so checked-in AOT kernels remain usable.
+const GRID_COUNT_CACHE_EPOCH: &str = "amda-compiler-v0.8.0-m8d-grid1";
+pub(crate) const GRID_COUNT_CACHE_MARKER: &[u8] = b"\0nctaid-v1";
+
+pub(crate) fn source_may_use_nctaid(source: &[u8]) -> bool {
+    source
+        .windows(b"nctaid".len())
+        .any(|part| part == b"nctaid")
+}
+
+fn source_epoch(source: &[u8]) -> &'static str {
+    if source_may_use_nctaid(source) {
+        GRID_COUNT_CACHE_EPOCH
+    } else {
+        COMPILER_CACHE_EPOCH
+    }
+}
 
 pub(crate) fn tier1_has_external_llvm() -> bool {
     std::env::var("AMDA_DISABLE_EXTERNAL_LLVM").as_deref() != Ok("1")
@@ -147,8 +166,9 @@ impl ArtifactCache {
 
     /// Computes the deterministic cache key for `(compiler_version, target_isa, tier, llvm_avail, source_bytes)`.
     pub fn compute_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        let mut buf = Vec::with_capacity(COMPILER_CACHE_EPOCH.len() + 26 + source.len());
-        buf.extend_from_slice(COMPILER_CACHE_EPOCH.as_bytes());
+        let epoch = source_epoch(source);
+        let mut buf = Vec::with_capacity(epoch.len() + 26 + source.len());
+        buf.extend_from_slice(epoch.as_bytes());
         buf.push(0);
         buf.extend_from_slice(target.as_str().as_bytes());
         buf.push(0);
@@ -164,7 +184,7 @@ impl ArtifactCache {
 
     /// Computes the LLVM-independent AOT bundle lookup key (`llvm = 1` for Tier 1).
     pub fn compute_aot_key(target: IsaTarget, tier: CompileTier, source: &[u8]) -> [u8; 32] {
-        crate::aot::compute_aot_key(COMPILER_CACHE_EPOCH, target, tier, source)
+        crate::aot::compute_aot_key(source_epoch(source), target, tier, source)
     }
 
     pub(crate) fn record_hit(&self) {

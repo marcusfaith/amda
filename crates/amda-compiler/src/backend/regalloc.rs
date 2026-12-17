@@ -220,12 +220,104 @@ const fn combine_div(a: Divergence, b: Divergence) -> Divergence {
     }
 }
 
+/// Collects thread-ID and grid-count special-register uses for native prologues.
+pub(super) fn kernel_special_usage(kernel: &IrKernel) -> (bool, bool, [bool; 3]) {
+    let mut uses_x = false;
+    let mut uses_yz = false;
+    let mut nctaid_axes = [false; 3];
+    let mut visit = |op: &IrOperand| match op {
+        IrOperand::Special(SpecialReg::TidX) => uses_x = true,
+        IrOperand::Special(SpecialReg::TidY | SpecialReg::TidZ) => uses_yz = true,
+        IrOperand::Special(SpecialReg::NctaIdX) => nctaid_axes[0] = true,
+        IrOperand::Special(SpecialReg::NctaIdY) => nctaid_axes[1] = true,
+        IrOperand::Special(SpecialReg::NctaIdZ) => nctaid_axes[2] = true,
+        _ => {}
+    };
+    for inst in &kernel.insts {
+        match &inst.op {
+            IrOp::Load { base, .. }
+            | IrOp::CvtaToGlobal { src: base, .. }
+            | IrOp::CvtaToShared { src: base, .. }
+            | IrOp::Mov { src: base, .. }
+            | IrOp::Cvt { src: base, .. }
+            | IrOp::Neg { src: base, .. }
+            | IrOp::Abs { src: base, .. }
+            | IrOp::UnaryMath { src: base, .. } => visit(base),
+            IrOp::Store { base, src, .. }
+            | IrOp::Bin {
+                lhs: base,
+                rhs: src,
+                ..
+            }
+            | IrOp::Setp {
+                lhs: base,
+                rhs: src,
+                ..
+            }
+            | IrOp::Selp {
+                a: base, b: src, ..
+            }
+            | IrOp::WarpShuffle {
+                src: base,
+                lane_delta: src,
+                ..
+            } => {
+                visit(base);
+                visit(src);
+            }
+            IrOp::Mad { a, b, c, .. }
+            | IrOp::Prmt { a, b, sel: c, .. }
+            | IrOp::Dp4a { a, b, c, .. }
+            | IrOp::Bfe {
+                src: a,
+                pos: b,
+                len: c,
+                ..
+            } => {
+                visit(a);
+                visit(b);
+                visit(c);
+            }
+            IrOp::Bfi {
+                insert,
+                base,
+                pos,
+                len,
+                ..
+            } => {
+                visit(insert);
+                visit(base);
+                visit(pos);
+                visit(len);
+            }
+            IrOp::Atomic { base, val, cmp, .. } => {
+                visit(base);
+                visit(val);
+                if let Some(c) = cmp {
+                    visit(c);
+                }
+            }
+            IrOp::LoadParam { .. }
+            | IrOp::WarpVote { .. }
+            | IrOp::MmaSync { .. }
+            | IrOp::Label(_)
+            | IrOp::Branch(_)
+            | IrOp::Barrier
+            | IrOp::MemBar
+            | IrOp::Return => {}
+        }
+    }
+    (uses_x, uses_yz, nctaid_axes)
+}
+
 /// Allocates physical AMDGPU SGPRs and VGPRs for `kernel` using linear-scan liveness.
 pub fn allocate_registers(
     kernel: &IrKernel,
     target: IsaTarget,
 ) -> Result<KernelAllocation, CompileError> {
     let divergence = analyze_divergence(kernel);
+    let (_, _, nctaid_axes) = kernel_special_usage(kernel);
+    let needs_grid_counts = nctaid_axes.into_iter().any(|used| used);
     let n_regs = kernel.reg_types.len();
 
     let mut first_use = vec![usize::MAX; n_regs];
@@ -377,16 +469,17 @@ pub fn allocate_registers(
     // ABI reservations:
     // SGPRs: s[0:1] dispatch_ptr, s[2:3] kernarg, s4..s6 workgroup_id_{x,y,z}, s7 pad,
     //        s[8:9] branch EXEC_SAVE, s[10:11] predicated-inst EXEC_SAVE, s12..s15 scratch
-    // Allocatable SGPR pool starts at s16 (max 101 so FLAT_SCRATCH/VCC/EXEC remain untouched)
+    // Allocatable SGPR pool starts at s16, or s20 when s16..s18 hold grid counts
+    // and s19 is the scalar division loop counter (max 101; FLAT_SCRATCH/VCC/EXEC untouched).
     // VGPRs: v0..v2 workitem_id_{x,y,z}, v3 pad, v4..v5 scratch data, v6..v7 scratch addr
     // Allocatable VGPR pool starts at v8 (max 251)
-    const FIRST_ALLOC_SGPR: usize = 16;
+    let first_alloc_sgpr: usize = if needs_grid_counts { 20 } else { 16 };
     const FIRST_ALLOC_VGPR: usize = 8;
     let mut sgpr_free_until = [0usize; 102];
     let mut vgpr_free_until = [0usize; 252];
-    let mut reg_map = vec![PhysReg::Sgpr(FIRST_ALLOC_SGPR as u8); n_regs];
+    let mut reg_map = vec![PhysReg::Sgpr(first_alloc_sgpr as u8); n_regs];
 
-    let mut max_sgpr_used: u8 = (FIRST_ALLOC_SGPR - 1) as u8;
+    let mut max_sgpr_used: u8 = (first_alloc_sgpr - 1) as u8;
     let mut max_vgpr_used: u8 = (FIRST_ALLOC_VGPR - 1) as u8;
 
     for (start, end, vreg) in intervals {
@@ -399,21 +492,21 @@ pub fn allocate_registers(
             // Every predicate (uniform or divergent) stores a full wavefront lane mask copied
             // to/from VCC (`s[106:107]` on Wave64, `vcc_lo` on Wave32).
             if target.native_wave_size() == 64 {
-                let s = alloc_pair(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
+                let s = alloc_pair(&mut sgpr_free_until, first_alloc_sgpr, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s + 1);
                 reg_map[vreg] = PhysReg::SgprPair(s);
             } else {
-                let s = alloc_single(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
+                let s = alloc_single(&mut sgpr_free_until, first_alloc_sgpr, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s);
                 reg_map[vreg] = PhysReg::Sgpr(s);
             }
         } else if !is_divergent {
             if is_64 {
-                let s = alloc_pair(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
+                let s = alloc_pair(&mut sgpr_free_until, first_alloc_sgpr, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s + 1);
                 reg_map[vreg] = PhysReg::SgprPair(s);
             } else {
-                let s = alloc_single(&mut sgpr_free_until, FIRST_ALLOC_SGPR, start, end + 1)?;
+                let s = alloc_single(&mut sgpr_free_until, first_alloc_sgpr, start, end + 1)?;
                 max_sgpr_used = max_sgpr_used.max(s);
                 reg_map[vreg] = PhysReg::Sgpr(s);
             }

@@ -1,7 +1,7 @@
 //! Tier 0 zero-LLVM direct AMDGPU native machine-code emitter (GFX9/10/11/12).
 
 use crate::backend::regalloc::{
-    allocate_registers, Divergence, KernelAllocation, PhysReg, RegAllocSummary,
+    allocate_registers, kernel_special_usage, Divergence, KernelAllocation, PhysReg, RegAllocSummary,
 };
 use crate::error::CompileError;
 use crate::ir::{
@@ -44,6 +44,9 @@ pub struct NativeModuleCode {
 const BRANCH_EXEC_SAVE_LO: u8 = 8;
 const BRANCH_EXEC_SAVE_HI: u8 = 9;
 const PRED_EXEC_SAVE_LO: u8 = 10;
+const NCTAID_BASE_SGPR: u8 = 16;
+const NCTAID_LOOP_SGPR: u8 = 19;
+const NCTAID_RESTORE_SGPR: u8 = 7;
 const SCRATCH_S0: u8 = 12;
 const SCRATCH_S1: u8 = 13;
 const SCRATCH_S2: u8 = 14;
@@ -969,19 +972,160 @@ pub fn compile_tier0_native(
     })
 }
 
+// AQL grid_size stores total work-items; PTX %nctaid needs the block count.
+// The workgroup size is a nonzero u16, validated by Context before dispatch.
+// Restore one dividend bit at a time, retaining the borrow bits in s15;
+// their complement is the exact unsigned quotient for any u32 grid size.
+fn emit_nctaid_quotient(e: &mut Emitter, axis: usize, loop_label: &str) {
+    let grid_offset = 12 + (axis as u32) * 4;
+    let workgroup_offset = if axis == 2 { 8 } else { 4 };
+    e.emit_s_load(SCRATCH_S0, 0, grid_offset, false);
+    e.emit_s_load(SCRATCH_S1, 0, workgroup_offset, false);
+    e.emit_waitcnt_lgkm();
+    if axis == 1 {
+        let lshr_op = if is_gfx11_plus(e.isa) {
+            0x0A
+        } else if e.isa == IsaTarget::Gfx1030 {
+            0x20
+        } else {
+            0x1E
+        };
+        e.emit_sop2(
+            lshr_op,
+            "s_lshr_b32",
+            SCRATCH_S1,
+            SCRATCH_S1,
+            128 + 16,
+            "s13, 16 ; workgroup_size_y",
+        );
+    } else {
+        let and_op = if is_gfx11_plus(e.isa) {
+            0x16
+        } else if e.isa == IsaTarget::Gfx1030 {
+            0x0E
+        } else {
+            0x0C
+        };
+        e.emit_sop2_lit(
+            and_op,
+            "s_and_b32",
+            SCRATCH_S1,
+            SCRATCH_S1,
+            0xFFFF,
+            "s13, 0xffff ; workgroup_size_xz",
+        );
+    }
+    e.emit_s_mov_b32(SCRATCH_S2, 0, true, "0 ; remainder");
+    e.emit_s_mov_b32(SCRATCH_S3, 0, true, "0 ; borrow bits");
+    e.emit_s_mov_b32(NCTAID_LOOP_SGPR, 31, true, "31 ; 32 quotient bits");
+    e.record_label(loop_label);
+    e.emit_sop2(
+        0x00,
+        "s_add_u32",
+        SCRATCH_S0,
+        SCRATCH_S0,
+        SCRATCH_S0,
+        "s12, s12 ; shift dividend",
+    );
+    e.emit_sop2(
+        0x04,
+        "s_addc_u32",
+        SCRATCH_S2,
+        SCRATCH_S2,
+        SCRATCH_S2,
+        "s14, s14 ; shift in dividend bit",
+    );
+    e.emit_sop2(
+        0x01,
+        "s_sub_u32",
+        SCRATCH_S2,
+        SCRATCH_S2,
+        SCRATCH_S1,
+        "s14, s13 ; trial subtract",
+    );
+    let cselect_op = if is_gfx11_plus(e.isa) { 0x30 } else { 0x0A };
+    e.emit_sop2(
+        cselect_op,
+        "s_cselect_b32",
+        NCTAID_RESTORE_SGPR,
+        SCRATCH_S1,
+        128,
+        "s13, 0 ; restore divisor on borrow",
+    );
+    e.emit_sop2(
+        0x04,
+        "s_addc_u32",
+        SCRATCH_S3,
+        SCRATCH_S3,
+        SCRATCH_S3,
+        "s15, s15 ; append borrow bit",
+    );
+    e.emit_sop2(
+        0x00,
+        "s_add_u32",
+        SCRATCH_S2,
+        SCRATCH_S2,
+        NCTAID_RESTORE_SGPR,
+        "s14, s7 ; restore remainder",
+    );
+    e.emit_sop2(
+        0x01,
+        "s_sub_u32",
+        NCTAID_LOOP_SGPR,
+        NCTAID_LOOP_SGPR,
+        129,
+        "s19, 1 ; loop counter",
+    );
+    let branch_op = if is_gfx11_plus(e.isa) {
+        0xBFA1_0000
+    } else {
+        0xBF84_0000
+    };
+    e.emit_s_branch("s_cbranch_scc0", branch_op, loop_label);
+    let xor_op = if is_gfx11_plus(e.isa) {
+        0x1A
+    } else if e.isa == IsaTarget::Gfx1030 {
+        0x12
+    } else {
+        0x10
+    };
+    let result = NCTAID_BASE_SGPR + axis as u8;
+    e.emit_sop2(
+        xor_op,
+        "s_xor_b32",
+        result,
+        SCRATCH_S3,
+        0xC1,
+        &format!("s15, -1 ; nctaid.{}", ["x", "y", "z"][axis]),
+    );
+}
+
 fn emit_kernel_native(
     kernel: &IrKernel,
     alloc: &KernelAllocation,
     isa: IsaTarget,
 ) -> Result<(Vec<u8>, String), CompileError> {
     let mut e = Emitter::new(isa);
+    let (uses_x, uses_yz, nctaid_axes) = kernel_special_usage(kernel);
+    for (axis, used) in nctaid_axes.into_iter().enumerate() {
+        if used {
+            let mut loop_label = format!("__amda_nctaid_div_{axis}");
+            while kernel
+                .insts
+                .iter()
+                .any(|inst| matches!(&inst.op, IrOp::Label(name) if name == &loop_label))
+            {
+                loop_label.push('_');
+            }
+            emit_nctaid_quotient(&mut e, axis, &loop_label);
+        }
+    }
 
     // On CDNA2/3 (`gfx90a`/`gfx942`) and RDNA3/4 (`gfx11xx`/`gfx12xx`), hardware packs
     // `(tid.z << 20) | (tid.y << 10) | tid.x` into `v0`. Extract `v2`/`v1` when 2D/3D IDs are used,
     // and always mask `v0` to `[9:0]` when `tid.x` is used so 2D/3D launches never pollute 1D `tid.x`.
     if has_packed_tid(isa) {
         let bfe_op = if is_gfx11_plus(isa) { 0x210 } else { 0x1C8 };
-        let (uses_x, uses_yz) = kernel_tid_usage(kernel);
         if uses_yz {
             e.emit_vop3(bfe_op, "v_bfe_u32", 2, 256, 128 + 20, 128 + 10, "v0, 20, 10 ; tid.z");
             e.emit_vop3(bfe_op, "v_bfe_u32", 1, 256, 128 + 10, 128 + 10, "v0, 10, 10 ; tid.y");
@@ -1006,92 +1150,6 @@ fn emit_kernel_native(
     e.finish(&kernel.name)
 }
 
-fn kernel_tid_usage(kernel: &IrKernel) -> (bool, bool) {
-    let mut uses_x = false;
-    let mut uses_yz = false;
-    let mut visit = |op: &IrOperand| match op {
-        IrOperand::Special(SpecialReg::TidX) => uses_x = true,
-        IrOperand::Special(SpecialReg::TidY | SpecialReg::TidZ) => uses_yz = true,
-        _ => {}
-    };
-    for inst in &kernel.insts {
-        match &inst.op {
-            IrOp::Load { base, .. }
-            | IrOp::CvtaToGlobal { src: base, .. }
-            | IrOp::CvtaToShared { src: base, .. }
-            | IrOp::Mov { src: base, .. }
-            | IrOp::Cvt { src: base, .. }
-            | IrOp::Neg { src: base, .. }
-            | IrOp::Abs { src: base, .. }
-            | IrOp::UnaryMath { src: base, .. } => visit(base),
-            IrOp::Store { base, src, .. }
-            | IrOp::Bin {
-                lhs: base,
-                rhs: src,
-                ..
-            }
-            | IrOp::Setp {
-                lhs: base,
-                rhs: src,
-                ..
-            }
-            | IrOp::Selp {
-                a: base, b: src, ..
-            }
-            | IrOp::WarpShuffle {
-                src: base,
-                lane_delta: src,
-                ..
-            } => {
-                visit(base);
-                visit(src);
-            }
-            IrOp::Mad { a, b, c, .. }
-            | IrOp::Prmt { a, b, sel: c, .. }
-            | IrOp::Dp4a { a, b, c, .. }
-            | IrOp::Bfe {
-                src: a,
-                pos: b,
-                len: c,
-                ..
-            } => {
-                visit(a);
-                visit(b);
-                visit(c);
-            }
-            IrOp::Bfi {
-                insert,
-                base,
-                pos,
-                len,
-                ..
-            } => {
-                visit(insert);
-                visit(base);
-                visit(pos);
-                visit(len);
-            }
-            IrOp::Atomic {
-                base, val, cmp, ..
-            } => {
-                visit(base);
-                visit(val);
-                if let Some(c) = cmp {
-                    visit(c);
-                }
-            }
-            IrOp::LoadParam { .. }
-            | IrOp::WarpVote { .. }
-            | IrOp::MmaSync { .. }
-            | IrOp::Label(_)
-            | IrOp::Branch(_)
-            | IrOp::Barrier
-            | IrOp::MemBar
-            | IrOp::Return => {}
-        }
-    }
-    (uses_x, uses_yz)
-}
 
 fn emit_ir_inst(
     e: &mut Emitter,
@@ -4164,21 +4222,9 @@ fn special_src0(
             );
             (u32::from(scratch_s), format!("s{scratch_s} ; ntid.z"))
         }
-        SpecialReg::NctaIdX => {
-            e.emit_s_load(scratch_s, 0, 12, false);
-            e.emit_waitcnt_lgkm();
-            (u32::from(scratch_s), format!("s{scratch_s} ; grid_x"))
-        }
-        SpecialReg::NctaIdY => {
-            e.emit_s_load(scratch_s, 0, 16, false);
-            e.emit_waitcnt_lgkm();
-            (u32::from(scratch_s), format!("s{scratch_s} ; grid_y"))
-        }
-        SpecialReg::NctaIdZ => {
-            e.emit_s_load(scratch_s, 0, 20, false);
-            e.emit_waitcnt_lgkm();
-            (u32::from(scratch_s), format!("s{scratch_s} ; grid_z"))
-        }
+        SpecialReg::NctaIdX => (16, "s16 ; nctaid.x".to_owned()),
+        SpecialReg::NctaIdY => (17, "s17 ; nctaid.y".to_owned()),
+        SpecialReg::NctaIdZ => (18, "s18 ; nctaid.z".to_owned()),
         SpecialReg::LaneId => {
             let gfx11 = is_gfx11_plus(e.isa);
             let mbcnt_lo = if gfx11 { 0x31F } else { 0x28C };
